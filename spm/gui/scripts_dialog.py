@@ -2,9 +2,11 @@
 
 Místní skripty jsou soubory *.spm ve složce scripts vedle aplikace (stejné pro všechny
 záložky). Zaškrtnuté se po odevzdání z této záložky spustí v pořadí seznamu (pořadí mění
-šipky). Síťové skripty záložky (<síťová složka>/.spm/scripts) spouští místní skript
-příkazem CALL SERVER; upravit je lze tady, pokud na to máte práva. Zkušební běh provede
-skript z editoru nad vybraným projektem bez zápisu.
+šipky). U vybraného místního skriptu lze zapnout spouštění i mimo odevzdání: po převzetí
+a ručně (pravým tlačítkem ve stromu projektu, s popiskem a maskou, kde se nabízí). Síťové
+skripty záložky (<síťová složka>/.spm/scripts) spouští místní skript příkazem CALL SERVER;
+ručně se všem nabízejí ty, které uvádí spm_config.json (manual_scripts). Upravit je lze tady,
+pokud na to máte práva. Zkušební běh provede skript z editoru nad vybraným projektem bez zápisu.
 """
 
 from __future__ import annotations
@@ -15,8 +17,11 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QKeySequence, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -119,7 +124,9 @@ class ScriptsDialog(QDialog):
         self.resize(1100, 720)
 
         intro = QLabel(f"Zaškrtnuté místní skripty se spustí po každém odevzdání se změnami ze záložky "
-                       f"<b>{tab}</b> – v pořadí seznamu. Místní skripty: <code>{store.scripts_dir()}</code>"
+                       f"<b>{tab}</b> – v pořadí seznamu. Spouštění po převzetí a ručně (pravým tlačítkem) "
+                       f"nastavíte u vybraného skriptu pod seznamem. Místní skripty: "
+                       f"<code>{store.scripts_dir()}</code>"
                        + (f"<br>Síťové skripty záložky (spouští je místní skript příkazem "
                           f"<code>CALL SERVER \"název\"</code>): <code>{self.net_folder}</code>"
                           if self.net_folder else ""))
@@ -152,7 +159,7 @@ class ScriptsDialog(QDialog):
         left = QWidget()
         left_lay = QVBoxLayout(left)
         left_lay.setContentsMargins(0, 0, 0, 0)
-        left_lay.addWidget(QLabel("Místní skripty (✔ = spouštět na této záložce):"))
+        left_lay.addWidget(QLabel("Místní skripty (✔ = spouštět při odevzdání z této záložky):"))
         left_lay.addWidget(self.list, 3)
         row = QHBoxLayout()
         for b in (self.btn_new, self.btn_rename, self.btn_delete):
@@ -163,6 +170,32 @@ class ScriptsDialog(QDialog):
         row.addWidget(self.btn_down)
         row.addStretch()
         left_lay.addLayout(row)
+        # spouštění vybraného skriptu mimo odevzdání (jen místní skripty, nastavení záložky)
+        self.trigger_box = QGroupBox("Vybraný skript – spouštět také")
+        self.chk_take = QCheckBox("Po převzetí (nad převzatými soubory)")
+        self.chk_manual = QCheckBox("Ručně – pravým tlačítkem ve stromu projektu")
+        self.edit_label = QLineEdit()
+        self.edit_label.setPlaceholderText("prázdné = název skriptu")
+        self.edit_mask = QLineEdit()
+        self.edit_mask.setPlaceholderText("prázdné = všude, např. **/PGMs_*")
+        self.edit_mask.setToolTip("Maska cesty složky nebo souboru, na které se skript nabízí "
+                                  "(jako masky ve skriptu; víc masek oddělte středníkem). Na řádku "
+                                  "projektu (celý projekt) se nabízejí jen skripty bez masky.")
+        self.chk_take.toggled.connect(lambda _on: self._store_triggers())
+        self.chk_manual.toggled.connect(lambda _on: self._store_triggers())
+        self.edit_label.editingFinished.connect(self._store_triggers)
+        self.edit_mask.editingFinished.connect(self._store_triggers)
+        self.net_info = QLabel()
+        self.net_info.setWordWrap(True)
+        form = QFormLayout()
+        form.addRow("Popisek v nabídce:", self.edit_label)
+        form.addRow("Nabízet jen na:", self.edit_mask)
+        box_lay = QVBoxLayout(self.trigger_box)
+        box_lay.addWidget(self.chk_take)
+        box_lay.addWidget(self.chk_manual)
+        box_lay.addLayout(form)
+        box_lay.addWidget(self.net_info)
+        left_lay.addWidget(self.trigger_box)
         left_lay.addWidget(QLabel("Síťové skripty záložky (CALL SERVER):"))
         left_lay.addWidget(self.net_list, 2)
         row = QHBoxLayout()
@@ -343,7 +376,51 @@ class ScriptsDialog(QDialog):
         self.editor.document().setModified(False)
         self.editor.setEnabled(name is not None)
         self.where.setText("" if name is None else "síťový skript" if folder is not None else "místní skript")
+        self._show_triggers()
         self._update_buttons()
+
+    def _show_triggers(self) -> None:
+        """Spouštění vybraného skriptu mimo odevzdání; síťový skript se ručně nabízí podle
+        spm_config.json (místně ho nastavit nelze)."""
+        local = self.current is not None and self.folder is None
+        t = store.triggers(self.settings, self.current) if local else store.triggers(self.settings, "")
+        widgets = (self.chk_take, self.chk_manual, self.edit_label, self.edit_mask)
+        for w in widgets:
+            w.blockSignals(True)
+        self.chk_take.setChecked(t["take"])
+        self.chk_manual.setChecked(t["manual"])
+        self.edit_label.setText(t["label"])
+        self.edit_mask.setText(t["mask"])
+        for w in widgets:
+            w.blockSignals(False)
+        for w in (self.chk_take, self.chk_manual):
+            w.setVisible(local)
+            w.setEnabled(local)
+        for w in (self.edit_label, self.edit_mask):
+            w.setEnabled(local and t["manual"])
+        shared = next((m for m in self.settings.manual_scripts
+                       if store.normalize_name(str(m.get("name") or "")).lower() == (self.current or "").lower()),
+                      None) if self.current is not None and self.folder is not None else None
+        if self.current is not None and self.folder is not None:
+            self.net_info.setText(
+                "Síťový skript se ručně nabízí všem podle spm_config.json (manual_scripts)."
+                + (f" Nabízí se: „{shared.get('label') or self.current}“"
+                   + (f", jen na {shared['mask']}" if shared.get("mask") else "") + "." if shared
+                   else " Tento skript tam uvedený není."))
+        else:
+            self.net_info.setText("")
+        self.net_info.setVisible(bool(self.net_info.text()))
+        self.trigger_box.setEnabled(self.current is not None)
+
+    def _store_triggers(self) -> None:
+        if self.current is None or self.folder is not None:
+            return
+        store.set_triggers(self.settings, self.current, take=self.chk_take.isChecked(),
+                           manual=self.chk_manual.isChecked(), label=self.edit_label.text().strip(),
+                           mask=self.edit_mask.text().strip())
+        for w in (self.edit_label, self.edit_mask):
+            w.setEnabled(self.chk_manual.isChecked())
+        self.window_._save_settings()
 
     def _update_buttons(self) -> None:
         has = self.current is not None
@@ -450,8 +527,16 @@ class ScriptsDialog(QDialog):
         app = self.window_.app_settings
         for ws in app.workspaces:
             view = app.view(ws["id"])
+            changed = False
             if old in view.scripts:
                 view.scripts = [new if n == old else n for n in view.scripts if new or n != old]
+                changed = True
+            if old in view.script_triggers:  # spouštění mimo odevzdání jde s názvem
+                data = view.script_triggers.pop(old)
+                if new:
+                    view.script_triggers[new] = data
+                changed = True
+            if changed:
                 app.store(view)
         self.window_._save_settings()
 

@@ -9,6 +9,10 @@ ADDED, MODIFIED, RENAMED, DELETED, UNCHANGED = "added", "modified", "renamed", "
 
 # kdy se skript spouští (proměnná {ACTION})
 SUBMIT, DEACTIVATE, PUBLISH, TEST = "submit", "deactivate", "publish", "test"
+# mimo odevzdání: ručně (pravé tlačítko) a po převzetí – celý skript smí zapisovat do místní
+# kopie (jako BEFORE), MIRROR nelze (nic se neodevzdává)
+MANUAL, TAKE = "manual", "take"
+LOCAL_ACTIONS = (MANUAL, TAKE)
 
 
 @dataclass(frozen=True)

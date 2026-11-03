@@ -1646,15 +1646,57 @@ class ProjectManager:
     def files_open_elsewhere(self, plan: UploadPlan, end_session: bool = False) -> dict[str, list[str]]:
         """Soubory k odevzdání, které má otevřené jiný program (CAD, právě se ukládá) -> programy
         (Restart Manager Windows, viz file_locks). Při deaktivaci i ostatní soubory místní kopie
-        (místní kopie se pak maže a otevřený soubor by v ní zůstal)."""
+        (místní kopie se pak maže a otevřený soubor by v ní zůstal).
+
+        Kontrolují se i ignorované soubory, které k odevzdávanému souboru patří podle názvu –
+        zámky programů (Cimatron: deska.elt -> deska.elt.lck$ / deska.lck$): program drží
+        otevřený zámek, ne samotný soubor (ten zapíše až při uložení). Ostatní ignorované
+        soubory ve složce (Thumbs.db…) ne."""
         local = self.local_dir(plan.name)
         paths = [lf.path for _, lf in plan.modified] + [lf.path for lf in plan.new]
         if end_session:
             paths += [p for p in plan.local_files if p not in paths]
-        found = file_locks.open_by([to_abs(local, p) for p in paths])
+        companions = self._ignored_companions(local, paths)
+        check = [to_abs(local, p) for p in paths] + [to_abs(local, c) for c in companions]
+        found = file_locks.open_by(check)
         by_path = {os.path.normcase(str(k)): v for k, v in found.items()}
-        return {p: by_path[os.path.normcase(str(to_abs(local, p)))] for p in paths
-                if os.path.normcase(str(to_abs(local, p))) in by_path}
+        result: dict[str, list[str]] = {}
+        for p in paths:
+            programs = by_path.get(os.path.normcase(str(to_abs(local, p))))
+            if programs is not None:
+                result[p] = list(programs)
+        for companion, owner in companions.items():
+            programs = by_path.get(os.path.normcase(str(to_abs(local, companion))))
+            if programs is None:
+                continue
+            name = companion.rpartition("/")[2]
+            labels = [f"{prog} (zámek {name})" for prog in programs] or [f"neznámém (zámek {name})"]
+            result[owner] = sorted(set(result.get(owner, [])) | set(labels), key=str.lower)
+        return result
+
+    def _ignored_companions(self, local: Path, paths: list[str]) -> dict[str, str]:
+        """Ignorované soubory místní kopie patřící k souborům paths podle názvu (začínají
+        názvem souboru nebo jeho názvem bez přípony): cesta doprovodného souboru -> soubor."""
+        by_folder: dict[str, list[str]] = {}
+        for p in paths:
+            by_folder.setdefault(p.rpartition("/")[0], []).append(p)
+        result: dict[str, str] = {}
+        for folder, files in by_folder.items():
+            try:
+                names = [e.name for e in os.scandir(to_abs(local, folder) if folder else local) if e.is_file()]
+            except OSError:
+                continue
+            ignored = [n for n in names if is_ignored(n, self.settings.ignore_patterns)
+                       and not n.lower().endswith(TEMP_SUFFIX)]
+            for n in ignored:
+                low = n.lower()
+                for p in files:
+                    base = p.rpartition("/")[2].lower()
+                    stem = os.path.splitext(base)[0]
+                    if low.startswith(base) or (stem and low.startswith(stem + ".")):
+                        result[f"{folder}/{n}" if folder else n] = p
+                        break
+        return result
 
     def plan_upload(self, name: str, progress: Progress | None = None) -> UploadPlan:
         """Porovná místní kopii s evidencí a připraví návrh změn (nic nezapisuje)."""
@@ -2014,6 +2056,45 @@ class ProjectManager:
         with ProjectDB.for_project(self.server_dir(name)) as db:
             files = [ScriptFile(f.path, UNCHANGED, f.file_id, sha256=f.sha256, size=f.size)
                      for f in db.active_files().values()]
+        return sorted(files, key=lambda f: f.path.lower())
+
+    def manual_script_files(self, name: str, scopes: list[str]) -> list[ScriptFile]:
+        """Vstup ručně spuštěného skriptu: soubory projektu v označených složkách (i podsložkách)
+        / označené soubory ('' = celý projekt), se stavem jako při odevzdání (moje změny
+        a nové soubory), ostatní beze změny; smazané v místní kopii ne. Složka „Jen místně“ =
+        místní soubory jako nové."""
+        def wanted(path: str) -> bool:
+            low = path.lower()
+            for scope in scopes or [""]:
+                s = scope.lower()
+                if not s or (low.startswith(s) if s.endswith("/") else low == s):
+                    return True
+            return False
+
+        server = self.server_dir(name)
+        if not db_path(server).exists():  # „Jen místně“
+            files = [ScriptFile(p, ADDED) for p in self.local_files(name)]
+        else:
+            plan = self.plan_upload(name)
+            files = [f for f in selection_files(plan, plan.default_assignments(), None)
+                     if f.status != DELETED]
+            # smazané v místní kopii (i přejmenované – jsou pod novou cestou) se nenabízejí
+            gone = {bf.file_id for bf in plan.missing}
+            known = {f.file_id for f in files if f.file_id} | gone
+            with ProjectDB.for_project(server) as db:
+                files += [ScriptFile(f.path, UNCHANGED, f.file_id, sha256=f.sha256, size=f.size)
+                          for f in db.active_files().values() if f.file_id not in known]
+        return sorted((f for f in files if wanted(f.path)), key=lambda f: f.path.lower())
+
+    def taken_script_files(self, name: str, paths: Iterable[str]) -> list[ScriptFile]:
+        """Vstup skriptů po převzetí: převzaté soubory (z paths ty, které teď opravdu držím –
+        bez ohledu na „Nestahovat neaktivované soubory“), beze změny."""
+        wanted = {p.lower() for p in paths}
+        _, manifest = self._manifest(name)
+        with ProjectDB.for_project(self.server_dir(name)) as db:
+            mine = db.locked_by(self._my_session(db, manifest.session_id))
+            files = [ScriptFile(f.path, UNCHANGED, f.file_id, sha256=f.sha256, size=f.size)
+                     for p, f in db.active_files().items() if p.lower() in wanted and f.file_id in mine]
         return sorted(files, key=lambda f: f.path.lower())
 
     def script_file_state(self, name: str, rel: str) -> tuple[str, ScriptFile | None, str]:

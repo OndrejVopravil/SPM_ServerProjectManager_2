@@ -648,3 +648,166 @@ def test_before_action_is_deactivate_when_submit_ends_work(window, monkeypatch):
     monkeypatch.setattr(main_window, "UploadDialog", Part)
     window._confirm_upload(plan, end_session=False)
     assert "akce submit" in window.shown[-1][0]
+
+
+# --- skripty mimo odevzdání: ručně (pravé tlačítko) a po převzetí -------------------------
+
+LIST_SCRIPT = '''LOG "slozka={FOLDER} nazev={FOLDER_NAME} pocet={COUNT(commit)} akce={ACTION}"
+FOR f IN commit
+    LOG "soubor {f.path} {f.status}"
+END
+WRITE "{LOCAL_DIR}/{FOLDER}/seznam.txt"
+    {COUNT(commit)}
+END
+'''
+
+
+def manual_script(win, text: str, name: str = "seznam.spm", **triggers) -> store.ManualScript:
+    store.save_script(name, text)
+    store.set_triggers(win.settings, name, manual=True, **triggers)
+    win.settings.save()
+    return next(s for s in store.manual_scripts(win.settings) if s.name == name)
+
+
+def test_manual_script_on_folder(window):
+    """Ručně na složce: vstup = soubory ve složce se stavem jako při odevzdání, celý skript smí
+    zapisovat do místní kopie; vytvořený soubor se pak odevzdá jako ručně vytvořený."""
+    script = manual_script(window, LIST_SCRIPT, mask="**/nc_codes")
+    pm = window.pm
+    pm.activate("058768", lock_paths=["dily/nc_codes/E01.nc"])
+    local = pm.local_dir("058768")
+    write(local / "dily/nc_codes/E01.nc", "E01 v2")
+    write(local / "dily/nc_codes/E03.nc", "E03")
+    select_project(window)
+    assert window.manual_scripts_for(["dily/nc_codes/"]) == [script]
+    assert window.manual_scripts_for([""]) == [] and window.manual_scripts_for(["vykres.pdf"]) == []
+    window.run_manual_script("058768", script, ["dily/nc_codes/"])
+    text, details = window.shown[-1]
+    assert "Skript proběhl: seznam" in text
+    assert "slozka=dily/nc_codes nazev=nc_codes pocet=3 akce=manual" in details
+    for line in ("soubor dily/nc_codes/E01.nc modified", "soubor dily/nc_codes/E02.nc unchanged",
+                 "soubor dily/nc_codes/E03.nc added"):
+        assert line in details
+    assert (local / "dily/nc_codes/seznam.txt").read_text(encoding="utf-8").strip() == "3"
+    plan = pm.plan_upload("058768")
+    assert "dily/nc_codes/seznam.txt" in [lf.path for lf in plan.new]  # jako vytvořený ručně
+    with ProjectDB.for_project(window.o / "058768") as db:
+        run = db.script_runs()[0]
+        assert run["action"] == "manual" and run["commit_id"] is None and run["ok"] == 1
+
+
+def test_manual_script_rules(window):
+    """MIRROR ručně nelze; zkušební běh nic nezapíše; jen na projektu, na kterém pracuji."""
+    pm = window.pm
+    script = manual_script(window, 'MIRROR commit "*.nc" TO "{TAB:W}"\n', name="zrcadlo.spm")
+    select_project(window)
+    window.run_manual_script("058768", script, [""])
+    assert "jen na projektu, na kterém pracujete" in window.shown[-1]   # projekt nemám aktivovaný
+    pm.activate("058768", lock_paths=[])
+    window.run_manual_script("058768", script, [""])
+    text, _ = window.shown[-1]
+    assert "SKRIPT SELHAL" in text and "MIRROR nelze použít při ručním spuštění" in text
+    dry = manual_script(window, LIST_SCRIPT)
+    window.run_manual_script("058768", dry, ["dily/"], dry=True)
+    assert "Zkušební běh – nic se nezapsalo" in window.shown[-1][0]
+    assert not (pm.local_dir("058768") / "dily/seznam.txt").exists()
+
+
+def test_manual_script_may_use_own_variable_folder(window):
+    """Proměnná „folder“ vlastního skriptu má přednost (starší skripty ji mohly používat)."""
+    script = manual_script(window, 'SET folder = "moje"\nLOG "f={FOLDER}"\n')
+    window.pm.activate("058768", lock_paths=[])
+    select_project(window)
+    window.run_manual_script("058768", script, ["dily/"])
+    text, details = window.shown[-1]
+    assert "Skript proběhl" in text and "f=moje" in details
+
+
+def test_manual_script_menu(window):
+    """Nabídka Spustit / Vyzkoušet skript ve stromu i na řádku projektu."""
+    from PySide6.QtWidgets import QMenu
+    manual_script(window, 'LOG "x"', label="Seznam NC", mask="**/nc_codes")
+    manual_script(window, 'LOG "y"', name="vse.spm")
+    window.pm.activate("058768", lock_paths=[])
+    select_project(window)
+    menu = QMenu()
+    window.add_script_menu(menu, ["dily/nc_codes/"])
+    subs = [a.menu() for a in menu.actions() if a.menu()]
+    assert [s.title() for s in subs] == ["Spustit skript", "Vyzkoušet skript (nic nezapíše)"]
+    assert [a.text() for a in subs[0].actions()] == ["Seznam NC", "vse"]
+    menu = QMenu()
+    window.add_script_menu(menu, [""], window.selected())             # celý projekt – bez masky
+    assert [a.text() for a in [a.menu() for a in menu.actions() if a.menu()][0].actions()] == ["vse"]
+
+
+def test_network_manual_scripts_from_shared_config(window):
+    from spm.scripting.runtime import offered_scripts
+    values = sc.parse(json.dumps({"manual_scripts": [{"name": "export", "label": "Export",
+                                                      "mask": "dily/**"}]}))
+    assert values["manual_scripts"] == [{"name": "export", "label": "Export", "mask": "dily/**"}]
+    with pytest.raises(sc.SharedConfigError):
+        sc.parse(json.dumps({"manual_scripts": [{"label": "bez názvu"}]}))
+    sc.apply(window.settings, values)
+    (script,) = store.manual_scripts(window.settings)
+    assert script == store.ManualScript("export.spm", "Export", "dily/**", network=True)
+    assert script.folder(window.o) == window.o / ".spm" / "scripts"
+    assert offered_scripts([script], ["dily/nc_codes/"]) == [script]
+    assert offered_scripts([script], ["vykres.pdf"]) == []
+
+
+def test_take_scripts_run_after_take(window, monkeypatch):
+    """Po Převzít se spustí skripty „Po převzetí“ nad převzatými soubory (bez ohledu na
+    Nestahovat neaktivované soubory) a smí zapisovat do místní kopie."""
+    store.save_script("prevzeti.spm", 'FOR f IN commit\n    LOG "prevzato {f.path}"\nEND\n'
+                                      'WRITE "{LOCAL_DIR}/prevzato.txt"\n    {ACTION} {COUNT(commit)}\nEND\n')
+    store.set_triggers(window.settings, "prevzeti.spm", take=True)
+    store.save_script("jen_odevzdani.spm", 'STOP "nemá běžet"')            # jen při odevzdání
+    window.settings.scripts = ["jen_odevzdani.spm"]
+    window.settings.skip_unlocked_download = True
+    assert store.take_scripts(window.settings) == ["prevzeti.spm"]
+    select_project(window)
+    monkeypatch.setattr(window, "_exec_dialog", lambda dlg, key: True)
+    window.take("dily/nc_codes/E01.nc")                                  # první převzetí = aktivace
+    text, details = window.shown[-1]
+    assert "byl stažen" in text and "Skripty po převzetí proběhly: prevzeti" in text
+    assert "prevzato dily/nc_codes/E01.nc" in details and "E02" not in details
+    local = window.pm.local_dir("058768")
+    assert (local / "prevzato.txt").read_text(encoding="utf-8").strip() == "take 1"
+    select_project(window)
+    window.take("dily/nc_codes/E02.nc")                                  # další převzetí
+    assert "Převzato k úpravě: 1" in window.shown[-1][0]
+    assert "prevzato dily/nc_codes/E02.nc" in window.shown[-1][1]
+    with ProjectDB.for_project(window.o / "058768") as db:
+        assert [r["action"] for r in db.script_runs()] == ["take", "take"]
+
+
+def test_scripts_dialog_triggers(window):
+    """Okno Skripty: u místního skriptu Po převzetí / Ručně, popisek a maska; přejmenování je
+    přenese."""
+    from spm.gui.scripts_dialog import ScriptsDialog
+    store.save_script("a.spm", 'LOG "a"')
+    dlg = ScriptsDialog(window, project="058768")
+    assert not dlg.edit_label.isEnabled()
+    dlg.chk_manual.setChecked(True)
+    dlg.edit_label.setText("Moje A")
+    dlg.edit_label.editingFinished.emit()
+    dlg.chk_take.setChecked(True)
+    assert store.triggers(window.settings, "a.spm") == {"take": True, "manual": True,
+                                                         "label": "Moje A", "mask": ""}
+    dlg._rename_in_tabs("a.spm", "b.spm")
+    assert "a.spm" not in window.settings.script_triggers
+    assert store.triggers(window.settings, "b.spm")["label"] == "Moje A"
+    dlg.deleteLater()
+
+
+def test_history_shows_script_runs_without_commit(window):
+    from spm.gui.timeline_dialog import TimelineDialog
+    script = manual_script(window, 'LOG "x"')
+    window.pm.activate("058768", lock_paths=[])
+    select_project(window)
+    window.run_manual_script("058768", script, [""])
+    with ProjectDB.for_project(window.o / "058768") as db:
+        dlg = TimelineDialog(db, "058768")
+        first = dlg.commits[0]
+        assert first["kind"] == "script-run" and "Skript spuštěný ručně: seznam – v pořádku" in first["comment"]
+        dlg.deleteLater()

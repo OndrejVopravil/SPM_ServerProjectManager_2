@@ -20,8 +20,7 @@ const SPM_RELEASE_NOTES = "Jen dvě hlavní akce: Převzít a Odevzdat (F3 podle
     . "Přejmenování zachová koncovku, našeptává názvy na stejné úrovni a jde i zpět na původní název.\n"
     . "Hledání i v názvech složek a v záložce Složka (Vyhledávám… / Nalezeno: N); Sbalit všechny složky.\n"
     . "Vzkaz zůstává otevřený, dokud ho autor neoznačí jako dokončený.\n"
-    . "Smazané neodevzdané soubory se ve stromu neukazují; přejmenovaný převzatý soubor zůstává zelený.\n"
-    . "Nový vzhled webu.";
+    . "Smazané neodevzdané soubory se ve stromu neukazují; přejmenovaný převzatý soubor zůstává zelený.\n";
 
 // --- data ---
 // Složka s databází (SQLite). Nejlépe mimo veřejnou složku webu; když to hosting neumožní,

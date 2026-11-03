@@ -187,6 +187,8 @@ class ProjectPanel(QWidget):
         # Otevřít soubory, které nemám převzaté: na pozadí je převezme (u projektu, na kterém
         # nepracuji, ho aktivuje) a pak otevře – nastaví hlavní okno (None = jen otevřít)
         self.open_taking: Callable[[list[str]], None] | None = None
+        # nabídka ručně spouštěných skriptů (okno ji doplní do kontextové nabídky)
+        self.add_script_menu: Callable[[QMenu, list[str]], None] | None = None
 
         self.title = QLabel()
         self.summary = QLabel()
@@ -1349,6 +1351,8 @@ class ProjectPanel(QWidget):
             act_note = menu.addAction("Přidat poznámku…" + many + "\tCtrl+N")
             act_history = menu.addAction("Historie souboru…")
             act_history.setEnabled(enabled["history"])
+        if self.add_script_menu is not None:
+            self.add_script_menu(menu, scopes)
         chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
         if chosen is None:
             return

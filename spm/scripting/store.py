@@ -108,6 +108,67 @@ def delete_script(name: str, folder: Path | None = None) -> None:
     recycle.to_recycle_bin([script_path(name, folder)])
 
 
+# --- spouštění mimo odevzdání (ručně, po převzetí) -------------------------------------
+# Kdy se místní skript spouští mimo odevzdání, si uživatel volí u záložky v okně Skripty
+# (Settings.script_triggers); síťové skripty nabízené ručně všem určuje spm_config.json
+# (Settings.manual_scripts). Jazyk skriptů se kvůli tomu nemění – starší verze SPM o těchto
+# událostech nevědí, a tak takové skripty nespouštějí.
+
+@dataclass(frozen=True)
+class ManualScript:
+    """Skript nabízený ručně (pravým tlačítkem ve stromu projektu)."""
+    name: str               # soubor skriptu (x.spm)
+    label: str = ""         # popisek v nabídce ('' = název bez přípony)
+    mask: str = ""          # kde se nabízí – maska cesty složky / souboru ('' = všude)
+    network: bool = False   # síťový skript záložky (spm_config.json), jinak místní
+
+    @property
+    def title(self) -> str:
+        return self.label or self.name.removesuffix(SCRIPT_EXT)
+
+    def folder(self, server_root: str | Path) -> Path | None:
+        return network_dir(Path(server_root)) if self.network else None
+
+
+def triggers(settings, name: str) -> dict:
+    """Nastavení skriptu mimo odevzdání: {"take", "manual", "label", "mask"}."""
+    data = settings.script_triggers.get(name) or {}
+    return {"take": bool(data.get("take")), "manual": bool(data.get("manual")),
+            "label": str(data.get("label") or ""), "mask": str(data.get("mask") or "")}
+
+
+def set_triggers(settings, name: str, **values) -> None:
+    data = {**triggers(settings, name), **values}
+    if data["take"] or data["manual"] or data["label"] or data["mask"]:
+        settings.script_triggers[name] = data
+    else:
+        settings.script_triggers.pop(name, None)
+
+
+def take_scripts(settings) -> list[str]:
+    """Místní skripty spouštěné po převzetí – v pořadí běhu jako při odevzdání, ostatní podle
+    názvu."""
+    existing = list_scripts()
+    names = [n for n in settings.scripts if n in existing]
+    names += [n for n in existing if n not in names]
+    return [n for n in names if triggers(settings, n)["take"]]
+
+
+def manual_scripts(settings) -> list[ManualScript]:
+    """Skripty nabízené ručně: místní (zaškrtnuté u záložky) a síťové ze spm_config.json."""
+    result = []
+    for name in list_scripts():
+        t = triggers(settings, name)
+        if t["manual"]:
+            result.append(ManualScript(name, t["label"], t["mask"]))
+    for item in settings.manual_scripts:
+        name = normalize_name(str(item.get("name") or ""))
+        if not validate_name(name):
+            result.append(ManualScript(name, str(item.get("label") or ""), str(item.get("mask") or ""),
+                                       network=True))
+    return result
+
+
 # --- nedokončený běh ----------------------------------------------------------------
 
 @dataclass

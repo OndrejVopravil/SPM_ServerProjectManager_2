@@ -93,6 +93,12 @@ class Settings:
     tab_color: str = ""
     # Skripty spouštěné po odevzdání z této záložky (názvy souborů ve složce scripts, v pořadí běhu)
     scripts: list[str] = field(default_factory=list)
+    # Místní skripty záložky spouštěné i mimo odevzdání: název -> {"take": po převzetí,
+    # "manual": ručně (pravé tlačítko), "label": popisek v nabídce, "mask": kde se ručně nabízí}
+    script_triggers: dict[str, dict] = field(default_factory=dict)
+    # Síťové skripty (<síťová složka>/.spm/scripts) nabízené všem ručně – jen ze spm_config.json
+    # (manual_scripts): [{"name", "label", "mask"}]
+    manual_scripts: list[dict] = field(default_factory=list)
     # Archivace dokončených projektů (společná konfigurace spm_config.json; archiv je vždy
     # v <síťová složka>/.spm/archiv): kolik záloh každého souboru se do archivu ponechá a kdo
     # smí archivovat, vracet z archivu a uklízet zálohy (loginy; prázdné = nikdo)
@@ -177,8 +183,8 @@ INTERNAL_FIELDS = ("workspace_id", "_app")
 # Nastavení, která má každá záložka vlastní; ostatní (kromě ui) jsou osobní – pro všechny záložky
 WORKSPACE_FIELDS = ("server_root", "local_root", "folder_root", "backup_enabled", "backup_count",
                     "check_forbidden_chars", "ignore_patterns", "known_default_ignore",
-                    "server_id", "server_name", "tab_color", "scripts",
-                    "archive_keep_backups", "archivers", "messages_archive_days", "usage_report")
+                    "server_id", "server_name", "tab_color", "scripts", "script_triggers",
+                    "manual_scripts", "archive_keep_backups", "archivers", "messages_archive_days", "usage_report")
 PERSONAL_FIELDS = tuple(f.name for f in fields(Settings)
                         if f.name not in WORKSPACE_FIELDS + INTERNAL_FIELDS + ("ui",))
 DEFAULT_WORKSPACE_NAME = "Projekty"
@@ -235,6 +241,8 @@ class AppSettings:
         ws["ignore_patterns"] = list(ws["ignore_patterns"])
         ws["known_default_ignore"] = list(ws["known_default_ignore"])
         ws["scripts"] = list(ws["scripts"])
+        ws["script_triggers"] = {k: dict(v) for k, v in ws["script_triggers"].items()}
+        ws["manual_scripts"] = [dict(m) for m in ws["manual_scripts"]]
         ws["archivers"] = list(ws["archivers"])
         return ws
 

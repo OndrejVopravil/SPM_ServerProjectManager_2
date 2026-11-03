@@ -204,6 +204,8 @@ PROJECT_COMMENT = "project-comment"  # změna komentáře projektu (komentář z
 MIRROR = "mirror"                   # soubory zrcadlené z jiného serveru (v cílovém projektu)
 ARCHIVED = "archived"               # projekt archivován (zip v archivní složce)
 UNARCHIVED = "unarchived"           # projekt obnoven z archivu
+# jen v historii (časová osa), ne v tabulce commits: skript spuštěný ručně / po převzetí
+SCRIPT_RUN = "script-run"
 
 COMMIT_LABELS = {
     UPLOAD: "Odevzdání",
@@ -216,6 +218,7 @@ COMMIT_LABELS = {
     MIRROR: "Zrcadlení",
     ARCHIVED: "Archivace",
     UNARCHIVED: "Obnova z archivu",
+    SCRIPT_RUN: "Skript",
 }
 
 

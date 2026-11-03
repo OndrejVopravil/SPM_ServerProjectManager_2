@@ -24,7 +24,7 @@ FUNCTIONS = [
 def _index() -> str:
     def links(items):
         return " · ".join(f'<a href="#{a}">{t}</a>' for a, t in items)
-    return (f'<p><b>Základy:</b> <a href="#zaklady">Jak skript běží</a> · <a href="#zapis">Zápis</a> · '
+    return (f'<p><b>Základy:</b> <a href="#zaklady">Jak skript běží</a> · <a href="#mimo">Ručně a po převzetí</a> · <a href="#zapis">Zápis</a> · '
             f'<a href="#mnoziny">Množiny souborů</a> · <a href="#promenne">Vestavěné proměnné</a> · '
             f'<a href="#vlastnosti">Vlastnosti souboru</a> · <a href="#pocitani">Počítání</a> · '
             f'<a href="#podminky">Podmínky</a> · '
@@ -61,6 +61,32 @@ odevzdají také).</li>
 jen číst. Chyba v zápisu skriptu nebo chyba v BEFORE = <b>nic se neodevzdá</b>. Chyba po
 nahrání = data jsou odevzdaná, místní kopie zůstane a skript spustíte znovu pravým tlačítkem
 na projektu (<i>Spustit skripty znovu</i>). Záznam každého běhu je v Historii projektu.</p>
+
+<a name="mimo"></a><h3>Spuštění ručně a po převzetí</h3>
+<p>Místní skript může běžet i mimo odevzdání – v okně Skripty u vybraného skriptu zaškrtněte:</p>
+<ul>
+<li><b>Po převzetí</b> – po úspěšném <i>Převzít</i> (dialog nebo F3; ne při Otevřít ani při
+aktivaci kvůli nové složce). <code>commit</code> = převzaté soubory,
+<code>{ACTION}</code> = take.</li>
+<li><b>Ručně</b> – pravým tlačítkem ve stromu projektu (složka, soubory) nebo na řádku projektu
+(celý projekt): <i>Spustit skript</i> / <i>Vyzkoušet skript</i>. <code>commit</code> = soubory
+v označených složkách (i podsložkách) se stavem jako při odevzdání (vaše změny, nové soubory),
+ostatní beze změny, <code>{ACTION}</code> = manual, <code>{FOLDER}</code> = složka, na kterou
+jste klepli. Popisek v nabídce a maska <i>Nabízet jen na</i> (např. <code>**/PGMs_*</code>)
+určují, kde se skript nabízí; na řádku projektu jen skripty bez masky. Jen na projektu, na
+kterém pracujete (nebo „Jen místně“).</li>
+</ul>
+<p>Takový skript běží celý najednou (BEFORE i zbytek) a <b>smí v celé délce vytvářet a přepisovat
+soubory v místní kopii</b> (jako BEFORE; zápis do nepřevzatého souboru se zeptá a soubor
+převezme). Navíc smí soubory v místní kopii <b>mazat a přejmenovávat</b> (DELETE – do Koše,
+RENAME, REPLACE NAMES) – jen ty, které držíte, a své nové soubory; volný soubor nejdřív
+převezměte příkazem ACTIVATE. Přesun (kopie + smazání originálu) se při odevzdání pozná jako
+přesun – historie souboru zůstane. Změny se pak při odevzdání chovají, jako byste je udělali ručně. <b>MIRROR nelze</b>
+– nic se neodevzdává. Při chybě zůstane, co skript stihl udělat; po opravě ho spusťte znovu
+ručně. Síťové skripty se ručně nabízejí všem, když je uvádí <code>spm_config.json</code>:</p>
+<p><code>"manual_scripts": [{"name": "export", "label": "Export pro výrobu", "mask": "**/PGMs_*"}]</code></p>
+<p>Starší verze SPM o těchto volbách nevědí – takové skripty spouštějí jen při odevzdání (pokud
+jsou u záložky zaškrtnuté).</p>
 
 <a name="zapis"></a><h3>Zápis skriptu</h3>
 <ul>
@@ -113,7 +139,8 @@ vlastnost <code>.status</code>):</p>
 <tr><td><code>{PROJECT}</code>, <code>{PROJECT_ID}</code></td><td>název projektu, jeho trvalá identita</td></tr>
 <tr><td><code>{COMMENT}</code></td><td>komentář odevzdání</td></tr>
 <tr><td><code>{COMMIT_ID}</code></td><td>číslo odevzdání v historii projektu (v BEFORE prázdné)</td></tr>
-<tr><td><code>{ACTION}</code></td><td>submit (odevzdání), deactivate (deaktivace), publish (publikování), test (zkušební běh)</td></tr>
+<tr><td><code>{ACTION}</code></td><td>submit (odevzdání), deactivate (deaktivace), publish (publikování), test (zkušební běh), manual (ručně), take (po převzetí)</td></tr>
+<tr><td><code>{FOLDER}</code>, <code>{FOLDER_NAME}</code></td><td>ručně: složka, na kterou jste klepli (cesta v projektu, prázdná = celý projekt), a její název; vlastní proměnná stejného jména má přednost</td></tr>
 <tr><td><code>{DATE}</code>, <code>{TIME}</code></td><td>datum RRMMDD (261017), čas HHMM (0905)</td></tr>
 <tr><td><code>{YY} {YYYY} {MM} {DD} {HH} {MIN} {SS}</code></td><td>jednotlivé části data a času</td></tr>
 <tr><td><code>{LOCAL_DIR}</code>, <code>{SERVER_DIR}</code></td><td>místní kopie projektu, projekt na síti</td></tr>
@@ -302,12 +329,13 @@ ZIP "{WORK}/nc" TO "{WORK}/nc.zip"</pre>
 
 <a name="delete"></a><h3>DELETE – smazání</h3>
 <p>Smaže soubor nebo složku. V <code>{WORK}</code> rovnou, jinde do Koše. Neexistující
-cesta se jen zapíše do záznamu.</p>
+cesta se jen zapíše do záznamu. V místní kopii projektu jen při
+<a href="#mimo">ručním spuštění a po převzetí</a> (soubory, které držíte, a vaše nové).</p>
 <pre>DELETE "{WORK}/nc"
 DELETE "P:\\Predani\\{PROJECT}\\stare.zip"</pre>
 
 <a name="rename"></a><h3>RENAME – přejmenování</h3>
-<p><code>RENAME "cesta" TO "nový název"</code> – ve stejné složce; cíl nesmí existovat.</p>
+<p><code>RENAME "cesta" TO "nový název"</code> – ve stejné složce; cíl nesmí existovat. V místní kopii projektu jen při <a href="#mimo">ručním spuštění a po převzetí</a> (soubory, které držíte, a vaše nové; nový název nesmí na serveru patřit souboru, který nedržíte).</p>
 <pre>RENAME "{WORK}/x.zip" TO "{PROJECT}_{DATE}.zip"</pre>
 
 <a name="replace"></a><h3>REPLACE NAMES – nahrazení v názvech</h3>

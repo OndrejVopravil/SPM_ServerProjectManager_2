@@ -64,8 +64,8 @@ from ..sync import (
     validate_project_name,
 )
 from ..scripting import store as script_store
-from ..scripting.model import ADDED, DEACTIVATE, PUBLISH, SUBMIT, RunReport, ScriptFile, TabInfo
-from ..scripting.runtime import ScriptEnv, ScriptSession, clear_stale_marks
+from ..scripting.model import ADDED, DEACTIVATE, MANUAL, PUBLISH, SUBMIT, TAKE, RunReport, ScriptFile, TabInfo
+from ..scripting.runtime import ScriptEnv, ScriptSession, clear_stale_marks, offered_scripts
 from .comment_dialog import CommentDialog
 from .script_ui import GuiScriptUI
 from .scripts_dialog import ScriptsDialog
@@ -643,6 +643,7 @@ class MainWindow(QMainWindow):
         self.panel.can_activate = self._in(pane, lambda: self._can_activate_selected())
         self.panel.quick_activate = self._in(pane, lambda: self.quick_activate())
         self.panel.open_taking = self._in(pane, lambda paths: self.open_taking(paths))
+        self.panel.add_script_menu = self._in(pane, lambda menu, scopes: self.add_script_menu(menu, scopes))
         self.panel.mirror_source_label = self.mirror_source_label
         self.panel.mirror_target_label = self.mirror_target_label
         self.panel.tree.default_expanded = settings.tree_expanded  # výchozí stav složek ve stromu
@@ -1900,6 +1901,7 @@ class MainWindow(QMainWindow):
         act_copy_path.setToolTip("Cesta k místní složce projektu do schránky")
         act_copy_path.triggered.connect(lambda: self.copy_local_path())
         act_copy_path.setEnabled(self._has_local_copy())
+        p = self.selected()
         actions = [self.act_take, self.act_submit, self.act_update, None, self.act_open, self.act_history, self.act_notes,
                    self.act_restore, self.act_storage, self.act_archive, None, self.act_favorite,
                    self.act_comment,
@@ -1916,6 +1918,8 @@ class MainWindow(QMainWindow):
                 menu.addSeparator()
             else:
                 menu.addAction(act)
+        if p is not None:
+            self.add_script_menu(menu, [""], p)  # skripty nad celým projektem (bez masky)
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     # --- akce ----------------------------------------------------------------
@@ -1969,9 +1973,12 @@ class MainWindow(QMainWindow):
                 msg += f"\n\nPůvodní místní složka byla přesunuta do:\n{res.moved_to}"
             self.refresh()
             if res.external:
-                QMessageBox.warning(self, "Převzít", msg + "\n\n" + format_external(res.external))
-            else:
-                QMessageBox.information(self, "Převzít", msg)
+                msg += "\n\n" + format_external(res.external)
+            if not self.run_take_scripts(p.name, paths, "Převzít", msg, warn=bool(res.external)):
+                if res.external:
+                    QMessageBox.warning(self, "Převzít", msg)
+                else:
+                    QMessageBox.information(self, "Převzít", msg)
             self._open_notes_if_new(p.name, only_for_me=False, after_activation=True)
 
         run_task(self, f"Převzetí projektu {p.name}", self.pm.activate, p.name, paths,
@@ -2035,7 +2042,11 @@ class MainWindow(QMainWindow):
             if res.conflicts:
                 msg += "\n\n" + "\n".join(res.conflicts)
             if res.external:
-                QMessageBox.warning(self, "Převzít", msg + "\n\n" + format_external(res.external))
+                msg += "\n\n" + format_external(res.external)
+            if self.run_take_scripts(p.name, paths, "Převzít", msg, warn=bool(res.external or res.conflicts)):
+                return
+            if res.external:
+                QMessageBox.warning(self, "Převzít", msg)
             else:
                 QMessageBox.information(self, "Převzít", msg)
 
@@ -2510,12 +2521,134 @@ class MainWindow(QMainWindow):
                 for ws in self.app_settings.workspaces if not ws.get("folder_root")]
 
     def script_env(self, name: str, action: str, files: list[ScriptFile], comment: str = "",
-                   commit_id: int | None = None) -> ScriptEnv:
+                   commit_id: int | None = None, folder: str = "") -> ScriptEnv:
         tabs = self.tab_infos()
         tab = next(t for t in tabs if t.ws_id == self.settings.workspace_id)
         return ScriptEnv(self.pm, name, action, files, comment, commit_id, tab, tabs,
                          lambda t: self.pm_for(t.ws_id), nick=self.settings.nickname,
-                         ui=self.script_ui, secrets=dict(self.settings.secrets))
+                         ui=self.script_ui, secrets=dict(self.settings.secrets), folder=folder)
+
+    # --- skripty spouštěné ručně (pravým tlačítkem) ----------------------------------
+
+    def manual_scripts_for(self, scopes: list[str]) -> list[script_store.ManualScript]:
+        """Skripty, které se nabízejí pro označené položky ('' = celý projekt)."""
+        return offered_scripts(script_store.manual_scripts(self.settings), scopes)
+
+    def add_script_menu(self, menu: QMenu, scopes: list[str], project: ProjectStatus | None = None) -> None:
+        """Do nabídky přidá „Spustit skript“ a „Vyzkoušet skript“ (jen když nějaký skript
+        připadá v úvahu). Spustit lze jen na projektu, na kterém pracuji, nebo „Jen místně“."""
+        p = project or self.panel.project
+        scripts = self.manual_scripts_for(scopes)
+        if p is None or not scripts:
+            return
+        pane = self.pane
+        can = p.mine or p.local_only
+        menu.addSeparator()
+        for title, dry in (("Spustit skript", False), ("Vyzkoušet skript (nic nezapíše)", True)):
+            sub = menu.addMenu(title)
+            sub.setEnabled(can)
+            for script in scripts:
+                act = sub.addAction(script.title + ("  (síťový)" if script.network else ""))
+                act.triggered.connect(self._in(pane, lambda _=False, s=script, d=dry:
+                                               self.run_manual_script(p.name, s, scopes, d)))
+        if not can:
+            menu.addAction("(skripty jen na projektu, na kterém pracujete)").setEnabled(False)
+
+    def run_manual_script(self, name: str, script: script_store.ManualScript, scopes: list[str],
+                          dry: bool = False) -> None:
+        """Ručně spuštěný skript nad označenými složkami / soubory ('' = celý projekt): celý
+        skript smí vytvářet a přepisovat soubory v místní kopii; při odevzdání se změny chovají,
+        jako by je udělal uživatel."""
+        title = f"Skript {script.title}" + (" – zkouška" if dry else "")
+        p = self.pm.project_status(name)
+        if p is None or not (p.mine or p.local_only):
+            QMessageBox.warning(self, title, "Skript lze spustit jen na projektu, na kterém pracujete.")
+            return
+        try:
+            text = script_store.load_script(script.name, script.folder(self.pm.server_root))
+        except OSError as e:
+            QMessageBox.warning(self, title, f"Skript {script.name} nelze načíst:\n{e}")
+            return
+        # {FOLDER}: složka, na kterou jsem klepl; u souborů jejich složka (je-li společná)
+        folders = {s if s.endswith("/") else (s.rpartition("/")[0] + "/" if "/" in s else "") for s in scopes}
+        folder = folders.pop() if len(folders) == 1 else ""
+        pm = self.pm
+        self.run_local_scripts(name, MANUAL, [(script.name, text)], lambda: pm.manual_script_files(name, scopes),
+                               title, folder=folder, dry=dry, record=not p.local_only)
+
+    def run_take_scripts(self, name: str, paths: list[str], title: str, summary: str,
+                         warn: bool = False) -> bool:
+        """Po Převzít: místní skripty záložky označené „Po převzetí“ nad převzatými soubory.
+        Vrací False, když žádné nejsou (výsledek převzetí pak ukáže volající)."""
+        names = script_store.take_scripts(self.settings)
+        if not names:
+            return False
+        scripts = []
+        for script in names:
+            try:
+                scripts.append((script, script_store.load_script(script)))
+            except OSError as e:
+                QMessageBox.warning(self, title, summary + f"\n\nSkript {script} nelze načíst – skripty po "
+                                    f"převzetí se nespustily:\n{e}")
+                return True
+        pm = self.pm
+        self.run_local_scripts(name, TAKE, scripts, lambda: pm.taken_script_files(name, paths), title,
+                               summary=summary, warn=warn)
+        return True
+
+    def run_local_scripts(self, name: str, action: str, scripts: list[tuple[str, str]], files,
+                          title: str, folder: str = "", summary: str = "", dry: bool = False,
+                          record: bool = True, warn: bool = False) -> None:
+        """Skripty mimo odevzdání (ručně / po převzetí) na pozadí: celé najednou, smí vytvářet a
+        přepisovat soubory v místní kopii. files() = vstupní soubory (zjistí se na pozadí)."""
+        pm, pane = self.pm, self.pane
+        env = self.script_env(name, action, [], folder=folder)
+        session = ScriptSession(env, scripts, dry=dry)
+        if not session.ok:
+            session.abort()
+            QMessageBox.warning(self, title, (summary + "\n\n" if summary else "")
+                                + "Skript obsahuje chybu – nespustil se:\n\n" + session.report.error)
+            return
+        script_names = [s for s, _ in scripts]
+
+        def work(progress=None) -> RunReport:
+            env.files = files()
+            session.interp.progress = progress
+            session.run_local()
+            report = session.report
+            if not dry and record:
+                try:
+                    pm.record_script_run(name, None, action, script_names, report.ok, report.text)
+                except Exception as e:  # noqa: BLE001 – záznam nesmí zakrýt výsledek skriptu
+                    report.log.append(f"(Záznam do historie projektu se nepodařilo uložit: {e})")
+            return report
+
+        def done(report: RunReport) -> None:
+            with self.on_pane(pane):
+                self.refresh()
+            text = (summary + "\n\n") if summary else ""
+            shown = ", ".join(s.removesuffix(script_store.SCRIPT_EXT) for s in script_names)
+            if report.ok:
+                text += (f"Zkušební běh – nic se nezapsalo. Skript: {shown}" if dry else
+                         ("Skripty po převzetí proběhly: " if action == TAKE else "Skript proběhl: ") + shown)
+                icon = QMessageBox.Icon.Warning if warn else QMessageBox.Icon.Information
+            else:
+                text += (f"SKRIPT SELHAL:\n{report.error}\n\nCo skript stihl udělat, zůstalo v místní "
+                         "kopii. Po opravě ho můžete spustit znovu ručně.")
+                icon = QMessageBox.Icon.Warning
+            if session.interp.activated:
+                text += "\n\nSkript převzal: " + ", ".join(session.interp.activated[:15])
+            box = QMessageBox(icon, title, text, parent=self)
+            box.setDetailedText(report.text)
+            box.exec()
+
+        def failed(_message: str) -> None:
+            session.abort()
+            with self.on_pane(pane):
+                self.refresh()
+
+        run_task(self, f"{title} – projekt {name}", work, status_text="Spouštím skript…",
+                 on_done=done, on_error=failed)
 
     def load_tab_scripts(self) -> tuple[list[tuple[str, str]], str]:
         """Skripty záložky (název, text) v pořadí běhu; chyba = chybějící / nečitelný soubor."""

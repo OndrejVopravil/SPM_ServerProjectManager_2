@@ -1458,3 +1458,80 @@ def test_arithmetic_errors(env, text, message):
 def test_arithmetic_syntax_errors(text, message):
     with pytest.raises(ScriptSyntaxError, match=re.escape(message)):
         lang.parse_script(text)
+
+
+# --- ruční spuštění / po převzetí (celý skript jako BEFORE) ------------------------------
+
+def local_run(e, text, files=None, ui=None, dry=False, folder=""):
+    env = e.make(files if files is not None else [], action="manual", comment="", commit_id=None)
+    env.ui, env.folder = ui, folder
+    session = ScriptSession(env, [("r.spm", text)], dry=dry)
+    session.run_local()
+    return session
+
+
+def test_local_run_writes_into_local_copy_and_asks_for_unlocked(env):
+    env.alice.activate("058768", lock_paths=["dily/nc_codes/E01.nc"])
+    local = env.alice.local_dir("058768")
+    s = local_run(env, 'WRITE "{LOCAL_DIR}/novy.txt"\n    {ACTION}\nEND\n')       # celý skript
+    assert s.ok, s.report.text
+    assert (local / "novy.txt").read_text(encoding="utf-8").strip() == "manual"
+    text = 'WRITE "{LOCAL_DIR}/dily/nc_codes/E02.nc"\n    prepsano\nEND\n'       # nepřevzatý soubor
+    s = local_run(env, text, ui=FakeUI(ask=False))
+    assert not s.ok and "odmítnut" in s.report.error and "nic se neodevzdá" not in s.report.error
+    s = local_run(env, text, ui=FakeUI(ask=True))
+    assert s.ok and s.interp.activated == ["dily/nc_codes/E02.nc"]
+
+
+def test_local_run_calls_script_with_before(env):
+    """CALL skriptu s blokem BEFORE: při ručním spuštění se provede celý."""
+    env.alice.activate("058768", lock_paths=[])
+    store.save_script("pomocny.spm", 'BEFORE\n    LOG "z before"\nEND\nLOG "po"\n',
+                      env.tmp / "skripty")
+    s = local_run(env, f'CALL "{(env.tmp / "skripty" / "pomocny.spm").as_posix()}"\n')
+    assert s.ok, s.report.text
+    assert "z before" in s.report.log and "po" in s.report.log
+
+
+def test_local_run_moves_own_files_but_not_others(env, monkeypatch):
+    """Ručně / po převzetí smí skript v místní kopii mazat (do Koše) a přejmenovávat soubory,
+    které držím, a své nové; přesun (kopie + smazání) se při odevzdání pozná jako přesun."""
+    from spm import recycle
+    monkeypatch.setattr(recycle, "to_recycle_bin", lambda paths: [Path(x).unlink() for x in paths])
+    env.alice.activate("058768", lock_paths=["dily/nc_codes/E01.nc"])
+    local = env.alice.local_dir("058768")
+    files = env.alice.manual_script_files("058768", ["dily/nc_codes/"])
+    move = ('FILES nc = commit "{FOLDER}/E01.nc"\n'
+            'FOR f IN nc\n    COPY f TO "{LOCAL_DIR}/{f.dir}/{f.stem}" FLAT\n'
+            '    DELETE "{LOCAL_DIR}/{f.path}"\nEND\n')
+    s = local_run(env, move, files=files, folder="dily/nc_codes/")
+    assert s.ok, s.report.text
+    assert not (local / "dily/nc_codes/E01.nc").exists() and (local / "dily/nc_codes/E01/E01.nc").is_file()
+    plan = env.alice.plan_upload("058768")
+    assert [x.new_path for x in plan.suggestions] == ["dily/nc_codes/E01/E01.nc"]   # přesun, ne nový
+    s = local_run(env, 'RENAME "{LOCAL_DIR}/dily/nc_codes/E01/E01.nc" TO "E01b.nc"\n')
+    assert s.ok, s.report.text                                               # můj (přesunutý) soubor
+    s = local_run(env, 'DELETE "{LOCAL_DIR}/dily/nc_codes/E02.nc"\n')          # nepřevzatý
+    assert not s.ok and "nemáte ho převzatý" in s.report.error
+    s = local_run(env, 'DELETE "{LOCAL_DIR}/dily"\n')                           # složka s cizím
+    assert not s.ok and "nemáte ho převzatý" in s.report.error
+    s = local_run(env, 'DELETE "{LOCAL_DIR}"\n')
+    assert not s.ok and "Celou místní kopii" in s.report.error
+    assert (local / "dily/nc_codes/E02.nc").exists()
+    write(local / "dily/nc_codes/novy.nc", "n")
+    s = local_run(env, 'RENAME "{LOCAL_DIR}/dily/nc_codes/novy.nc" TO "E02.nc"\n')
+    assert not s.ok and "už existuje" in s.report.error                       # místně existuje
+    path = local / "dily/nc_codes/E02.nc"
+    path.chmod(stat.S_IWRITE | stat.S_IREAD)
+    path.unlink()                                                             # cizí soubor místně smazán
+    s = local_run(env, 'RENAME "{LOCAL_DIR}/dily/nc_codes/novy.nc" TO "E02.nc"\n')
+    assert not s.ok and "na serveru už je soubor dily/nc_codes/E02.nc" in s.report.error
+    s = local_run(env, 'RENAME "{LOCAL_DIR}/dily/nc_codes/novy.nc" TO "E03.nc"\n')
+    assert s.ok, s.report.text                                               # můj nový soubor
+
+
+def test_before_still_cannot_delete_in_local_copy(env):
+    local = activate_and_edit(env)
+    plan, session = before_session(env, 'BEFORE\n    DELETE "{LOCAL_DIR}/dily/nc_codes/E01.nc"\nEND\n')
+    assert not session.run_before() and "V bloku BEFORE lze" in session.report.error
+    assert (local / "dily/nc_codes/E01.nc").exists()

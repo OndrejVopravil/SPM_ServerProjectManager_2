@@ -95,6 +95,18 @@ def _change_text(ch) -> str:
                      ch["old_path"] or "", ch["new_path"] or "", ch["backup_path"] or ""])
 
 
+SCRIPT_ACTIONS = {"manual": "Skript spuštěný ručně", "take": "Skript po převzetí"}
+
+
+def _script_record(run, key: int) -> dict:
+    """Běh skriptu bez odevzdání (ručně / po převzetí) jako záznam časové osy."""
+    names = ", ".join(n.removesuffix(".spm") for n in (run["scripts"] or "").split(",") if n)
+    return {"commit_id": key, "created_at": run["created_at"], "user": run["user"], "pc": run["pc"],
+            "kind": dbm.SCRIPT_RUN, "n_changes": 0,
+            "comment": f"{SCRIPT_ACTIONS.get(run['action'], 'Skript')}: {names} – "
+                       + ("v pořádku" if run["ok"] else "SELHAL")}
+
+
 def _comment(c) -> str:
     """Komentář záznamu pro zobrazení (u změny komentáře projektu jeho nový text)."""
     text = c["comment"] or ""
@@ -251,8 +263,19 @@ class TimelineDialog(QDialog):
         for ch in db.all_changes():
             self._changes[ch["commit_id"]].append(ch)
         self._runs: dict[int, list] = defaultdict(list)
+        loose = []
         for run in db.script_runs():
-            self._runs[run["commit_id"]].append(run)
+            if run["commit_id"] is None:
+                loose.append(run)
+            else:
+                self._runs[run["commit_id"]].append(run)
+        if loose:  # skripty spuštěné ručně / po převzetí – vlastní záznamy časové osy
+            for run in loose:
+                key = -run["run_id"]
+                self._runs[key].append(run)
+                self.commits.append(_script_record(run, key))
+            # nejnovější první; ve stejné sekundě běh skriptu za záznamem, po kterém spustil
+            self.commits.sort(key=lambda c: (c["created_at"], c["kind"] == dbm.SCRIPT_RUN), reverse=True)
         self.points = {p.commit_id: p for p in (catalog.points if catalog else [])}
         # hranice: pod nejstarším stavem, který lze obnovit celý (všechny starší celé nejdou)
         complete = [p.commit_id for p in self.points.values() if p.complete]
@@ -560,7 +583,7 @@ class TimelineDialog(QDialog):
         if runs:
             ok = bool(runs[0]["ok"])  # poslední běh
             self.btn_scripts.setText("Skripty: proběhly…" if ok else "Skripty: SELHALY…")
-            self.btn_scripts.setToolTip("Záznam běhu skriptů spuštěných po tomto odevzdání")
+            self.btn_scripts.setToolTip("Záznam běhu skriptů")
             self.btn_scripts.show()
         for ch in self.matching_changes(i):
             mark, ccolor = CHANGE_STYLE.get(ch["change_type"], ("", "#000000"))
@@ -717,6 +740,6 @@ class TimelineDialog(QDialog):
         parts = [f"{date_time(r['created_at'])}  {r['user']} ({r['pc']})  {r['scripts']}  – "
                  + ("v pořádku" if r["ok"] else "CHYBA") + "\n\n" + r["log"] for r in runs]
         box = QMessageBox(QMessageBox.Icon.Information, "Záznam skriptů",
-                          "Skripty spuštěné po odevzdání (nejnovější první) – podrobnosti níže.", parent=self)
+                          "Záznam běhu skriptů (nejnovější první) – podrobnosti níže.", parent=self)
         box.setDetailedText(("\n\n" + "-" * 60 + "\n\n").join(parts))
         box.exec()

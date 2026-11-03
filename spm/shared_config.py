@@ -27,8 +27,9 @@ FORMAT_KEY = "spm_config"
 FORMAT = 1
 # Nastavení řízená společnou konfigurací (ostatní zůstávají vždy místní)
 SHARED_FIELDS = ("backup_enabled", "backup_count", "ignore_patterns", "check_forbidden_chars",
-                 "archive_keep_backups", "archivers", "messages_archive_days", "usage_report")
-LIST_FIELDS = ("ignore_patterns", "archivers")
+                 "archive_keep_backups", "archivers", "messages_archive_days", "usage_report",
+                 "manual_scripts")
+LIST_FIELDS = ("ignore_patterns", "archivers", "manual_scripts")
 SERVER_ID, SERVER_NAME = "server_id", "server_name"
 OBSOLETE_KEYS = ("mirror_rules", "archive_root")  # dřívější nastavení – při uložení se ze souboru odstraní
 BACKUP_COUNT_MAX = 99
@@ -113,12 +114,33 @@ def parse(text: str) -> dict:
         if not isinstance(users, list) or not all(isinstance(u, str) for u in users):
             raise SharedConfigError("archivers: očekává se seznam loginů, např. [\"novak\"].")
         values["archivers"] = [u.strip() for u in users if u.strip()]
+    if "manual_scripts" in data:
+        values["manual_scripts"] = _parse_manual_scripts(data["manual_scripts"])
     for key in (SERVER_ID, SERVER_NAME):
         if key in data:
             if not isinstance(data[key], str):
                 raise SharedConfigError(f"{key}: očekává se text.")
             values[key] = data[key].strip()
     return values
+
+
+def _parse_manual_scripts(items) -> list[dict]:
+    """manual_scripts: síťové skripty nabízené všem ručně (pravým tlačítkem ve stromu projektu)
+    – [{"name": "export", "label": "Export pro výrobu", "mask": "**/PGMs_*"}]."""
+    usage = ('manual_scripts: očekává se seznam objektů, např. [{"name": "export", '
+             '"label": "Export pro výrobu", "mask": "**/PGMs_*"}].')
+    if not isinstance(items, list):
+        raise SharedConfigError(usage)
+    result = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
+            raise SharedConfigError(usage)
+        for key in ("label", "mask"):
+            if key in item and not isinstance(item[key], str):
+                raise SharedConfigError(f"manual_scripts: {key} u skriptu {item['name']} musí být text.")
+        result.append({"name": item["name"].strip(), "label": (item.get("label") or "").strip(),
+                       "mask": (item.get("mask") or "").strip()})
+    return result
 
 
 def probe(server_root: str, previous: SharedState | None = None) -> SharedState:

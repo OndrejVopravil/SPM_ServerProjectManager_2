@@ -90,6 +90,30 @@ def test_detect_files_before_submit(pm):
         held.close()
 
 
+def test_ignored_lock_file_of_submitted_file(pm):
+    """Cimatron drží otevřený zámek deska.elt.lck$ (ignorovaný, neodevzdává se), ne samotný
+    .elt – otevřený soubor se pozná podle zámku. Jiné ignorované soubory se nekontrolují."""
+    local = pm.local_dir("P")
+    write(local / "deska.elt", "d2")
+    for name in ("deska.elt.lck$", "deska.lck$", "Thumbs.db"):
+        write(local / name, "lock")
+    plan = pm.plan_upload("P")
+    assert [lf.path for lf in plan.new] == []                          # zámky se neodevzdávají
+    for lock in ("deska.elt.lck$", "deska.lck$"):
+        held = HeldOpen(local / lock)
+        try:
+            busy = pm.files_open_elsewhere(plan)
+            assert list(busy) == ["deska.elt"]
+            assert any(f"zámek {lock}" in label for label in busy["deska.elt"])
+        finally:
+            held.close()
+    held = HeldOpen(local / "Thumbs.db")                                 # nepatří k žádnému souboru
+    try:
+        assert pm.files_open_elsewhere(plan) == {}
+    finally:
+        held.close()
+
+
 def test_warning_dialog(pm, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication, QMessageBox

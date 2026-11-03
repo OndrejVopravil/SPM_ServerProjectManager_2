@@ -63,7 +63,10 @@ Další chování:
   autor neoznačí jako dokončený (i když ho adresát už vyřídil), dokončené se po čase archivují.
 - **Skripty** – vlastní jednoduchý jazyk spouštěný při odevzdání (`BEFORE` / po nahrání):
   zrcadlení do projektu jiné záložky (`MIRROR`), kopie, ZIP, textové soubory, dotazy na
-  uživatele… Editor s nápovědou, hledáním (Ctrl+F, F3) a zkušebním během. Změny jazyka musí
+  uživatele… Skript lze spouštět i **po převzetí** (nad převzatými soubory) a **ručně** pravým
+  tlačítkem na složce, souborech nebo projektu (popisek a maska, kde se nabízí; síťové skripty
+  pro všechny přes `spm_config.json` – `manual_scripts`); tehdy smí zapisovat do místní kopie,
+  MIRROR ne. Editor s nápovědou, hledáním (Ctrl+F, F3) a zkušebním během. Změny jazyka musí
   zůstat zpětně kompatibilní se staršími skripty.
 - **Archivace** dokončených projektů do zipu v `<síťová složka>/.spm/archiv` (jen oprávnění
   uživatelé) a obnova z archivu.
