@@ -22,7 +22,8 @@ def anchors() -> set[str]:
 
 def test_every_command_and_function_has_section():
     names = anchors()
-    commands = {"SET", "FILES", "PARSE", "IF", "FOR", "LOG", "STOP", "EXIT", "COPY", "ZIP", "UNZIP",
+    commands = {"SET", "FILES", "PARSE", "IF", "FOR", "LOG", "SHOW", "NOTE", "MESSAGE", "STOP", "EXIT",
+                "COPY", "MOVE", "ZIP", "UNZIP",
                 "MKDIR", "DELETE", "RENAME", "REPLACE", "WRITE", "MIRROR", "FORM", "CALL", "BEFORE",
                 "RUN", "POST"}
     assert {a for a, _ in COMMANDS} == {c.lower() for c in commands}

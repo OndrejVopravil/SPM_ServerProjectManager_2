@@ -62,7 +62,7 @@ class ProtectedZones:
     def from_workspaces(cls, workspaces: list[dict]) -> "ProtectedZones":
         zones = []
         for w in workspaces:
-            if w.get("folder_root"):
+            if w.get("folder_root") or w.get("system"):
                 continue
             for key, kind in (("server_root", SERVER), ("local_root", LOCAL)):
                 if w.get(key):

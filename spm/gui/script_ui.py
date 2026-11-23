@@ -1,4 +1,4 @@
-"""Dialogy skriptů (ASK, INPUT, CHOOSE, FORM) v okně aplikace.
+"""Dialogy skriptů (ASK, INPUT, CHOOSE, FORM, SHOW) v okně aplikace.
 
 Skript běží ve vlákně na pozadí; dialog se ukáže v hlavním vlákně a vlákno skriptu na
 odpověď počká (signál s BlockingQueuedConnection).
@@ -113,6 +113,9 @@ class GuiScriptUI(QObject, ScriptUI):
     def form(self, title: str, text: str, fields: list[dict]) -> dict | None:
         return self._call("form", title, text, fields)
 
+    def show(self, title: str, text: str) -> None:
+        self._call("show", title, text)
+
     # --- v hlavním vlákně ---
 
     def _ask(self, title: str, text: str) -> bool:
@@ -120,6 +123,9 @@ class GuiScriptUI(QObject, ScriptUI):
                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                       QMessageBox.StandardButton.Yes)
         return answer == QMessageBox.StandardButton.Yes
+
+    def _show(self, title: str, text: str) -> None:
+        QMessageBox.information(self._parent(), title, text)
 
     def _input(self, title: str, prompt: str, default: str) -> str | None:
         text, ok = QInputDialog.getText(self._parent(), title, prompt, QLineEdit.EchoMode.Normal, default)

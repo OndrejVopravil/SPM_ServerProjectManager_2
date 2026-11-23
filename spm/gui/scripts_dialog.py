@@ -44,7 +44,7 @@ from .script_help import EditorSearchBar, HelpPanel, ScriptEditor
 from .tab_bar import is_dark
 from .worker import run_task
 
-KEYWORDS = sorted(lang.RESERVED | {"PROJECT"}, key=len, reverse=True)
+KEYWORDS = sorted(lang.RESERVED | lang.CONTEXT_WORDS | {"PROJECT"}, key=len, reverse=True)
 IN_WRITE = 1  # stav řádku ve zvýraznění: uvnitř textu WRITE / APPEND
 
 
@@ -185,11 +185,18 @@ class ScriptsDialog(QDialog):
         self.chk_manual.toggled.connect(lambda _on: self._store_triggers())
         self.edit_label.editingFinished.connect(self._store_triggers)
         self.edit_mask.editingFinished.connect(self._store_triggers)
+        self.edit_vars = QLineEdit()
+        self.edit_vars.setPlaceholderText("např. stroj=DMU50; verze=2")
+        self.edit_vars.setToolTip("Proměnné nastavené před spuštěním z nabídky (oddělené středníkem). "
+                                  "Skript je použije jako {stroj}. Víc položek nabídky se stejným "
+                                  "skriptem a jinými proměnnými nastavíte v spm_config.json.")
+        self.edit_vars.editingFinished.connect(self._store_triggers)
         self.net_info = QLabel()
         self.net_info.setWordWrap(True)
         form = QFormLayout()
         form.addRow("Popisek v nabídce:", self.edit_label)
         form.addRow("Nabízet jen na:", self.edit_mask)
+        form.addRow("Proměnné:", self.edit_vars)
         box_lay = QVBoxLayout(self.trigger_box)
         box_lay.addWidget(self.chk_take)
         box_lay.addWidget(self.chk_manual)
@@ -384,41 +391,54 @@ class ScriptsDialog(QDialog):
         spm_config.json (místně ho nastavit nelze)."""
         local = self.current is not None and self.folder is None
         t = store.triggers(self.settings, self.current) if local else store.triggers(self.settings, "")
-        widgets = (self.chk_take, self.chk_manual, self.edit_label, self.edit_mask)
+        widgets = (self.chk_take, self.chk_manual, self.edit_label, self.edit_mask, self.edit_vars)
         for w in widgets:
             w.blockSignals(True)
         self.chk_take.setChecked(t["take"])
         self.chk_manual.setChecked(t["manual"])
         self.edit_label.setText(t["label"])
         self.edit_mask.setText(t["mask"])
+        self.edit_vars.setText(t["vars"])
         for w in widgets:
             w.blockSignals(False)
         for w in (self.chk_take, self.chk_manual):
             w.setVisible(local)
             w.setEnabled(local)
-        for w in (self.edit_label, self.edit_mask):
+        for w in (self.edit_label, self.edit_mask, self.edit_vars):
             w.setEnabled(local and t["manual"])
-        shared = next((m for m in self.settings.manual_scripts
-                       if store.normalize_name(str(m.get("name") or "")).lower() == (self.current or "").lower()),
-                      None) if self.current is not None and self.folder is not None else None
         if self.current is not None and self.folder is not None:
-            self.net_info.setText(
-                "Síťový skript se ručně nabízí všem podle spm_config.json (manual_scripts)."
-                + (f" Nabízí se: „{shared.get('label') or self.current}“"
-                   + (f", jen na {shared['mask']}" if shared.get("mask") else "") + "." if shared
-                   else " Tento skript tam uvedený není."))
+            self.net_info.setText(self._network_info(self.current))
         else:
             self.net_info.setText("")
         self.net_info.setVisible(bool(self.net_info.text()))
         self.trigger_box.setEnabled(self.current is not None)
+
+    def _network_info(self, name: str) -> str:
+        """Kdy se síťový skript spouští všem – podle spm_config.json."""
+        key = name.lower()
+
+        def listed(names) -> bool:
+            return any(store.normalize_name(n).lower() == key for n in names)
+        when = [w for w, on in (("při odevzdání (submit_scripts)", listed(self.settings.submit_scripts)),
+                                ("po převzetí (take_scripts)", listed(self.settings.take_scripts))) if on]
+        menu = [m for m in self.settings.manual_scripts
+                if store.normalize_name(str(m.get("name") or "")).lower() == key]
+        if menu:
+            when.append("ručně jako: " + ", ".join(
+                f"„{m.get('label') or name}“" + (f" (jen na {m['mask']})" if m.get("mask") else "")
+                for m in menu))
+        if not when:
+            return ("Síťový skript se všem spouští podle spm_config.json (submit_scripts, take_scripts, "
+                    "manual_scripts) – tento tam uvedený není; spustí ho jen CALL SERVER.")
+        return "Spouští se všem podle spm_config.json: " + "; ".join(when) + "."
 
     def _store_triggers(self) -> None:
         if self.current is None or self.folder is not None:
             return
         store.set_triggers(self.settings, self.current, take=self.chk_take.isChecked(),
                            manual=self.chk_manual.isChecked(), label=self.edit_label.text().strip(),
-                           mask=self.edit_mask.text().strip())
-        for w in (self.edit_label, self.edit_mask):
+                           mask=self.edit_mask.text().strip(), vars=self.edit_vars.text().strip())
+        for w in (self.edit_label, self.edit_mask, self.edit_vars):
             w.setEnabled(self.chk_manual.isChecked())
         self.window_._save_settings()
 

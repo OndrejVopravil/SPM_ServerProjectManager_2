@@ -136,6 +136,13 @@ class Call:
 
 
 @dataclass
+class DiskExpr:
+    """Soubory ze složky na disku: DISK "složka" ["maska"] (i podsložky)."""
+    folder: object
+    mask: Str | None = None
+
+
+@dataclass
 class SetExpr:
     """Výběr souborů: <množina> "maska" [STATUS a,b]."""
     source: str             # název množiny (commit nebo vlastní)
@@ -286,8 +293,23 @@ class MirrorCmd(Command):
 
 @dataclass
 class MessageCmd(Command):
-    """LOG, STOP."""
+    """LOG, STOP, SHOW."""
     expr: object
+
+
+@dataclass
+class NoteCmd(Command):
+    """NOTE "text" [FOR soubor, …] [TO "login", …] – poznámka k projektu / souborům."""
+    text: object
+    targets: list = field(default_factory=list)
+    recipients: list = field(default_factory=list)
+
+
+@dataclass
+class SendCmd(Command):
+    """MESSAGE TO "login", … "text" – vzkaz uživatelům síťové složky."""
+    recipients: list
+    text: object
 
 
 @dataclass
@@ -351,6 +373,9 @@ class PostCmd(Command):
 
 
 PLANNED: set[str] = set()  # příkazy z dalších etap (rozpoznají se, ale zatím je nelze použít)
+# Slova přidaná později – poznají se jen na svém místě (MOVE na začátku řádku, DISK za
+# „FILES x =“), nejsou rezervovaná: starší skripty je mohou mít jako názvy proměnných.
+CONTEXT_WORDS = {"MOVE", "DISK", "SHOW", "NOTE", "MESSAGE"}
 RESERVED = {"SET", "FILES", "PARSE", "IF", "ELSE", "END", "FOR", "IN", "COPY", "ZIP", "UNZIP",
             "MKDIR", "DELETE", "RENAME", "REPLACE", "NAMES", "WRITE", "APPEND", "MIRROR", "LOG",
             "STOP", "EXIT", "TO", "BASE", "KEEP", "FLAT", "NAME", "STATUS", "ENCODING", "CRLF",
@@ -815,17 +840,27 @@ def _parse_simple(keyword: str, cur: _Line, number: int):
         cur.expect_op("=")
         tok = cur.next()
         if tok.kind != "name":
-            raise cur.error("Očekává se zdroj souborů – commit nebo název jiné množiny.")
-        cmd = FilesCmd(keyword, number, name, cur.set_tail(tok.value))
+            raise cur.error("Očekává se zdroj souborů – commit, project_files, DISK \"složka\" "
+                            "nebo název jiné množiny.")
+        nxt = cur.peek()
+        if tok.value.upper() == "DISK" and nxt is not None and nxt.kind != "name":
+            folder = cur.expr()
+            mask = None
+            tok2 = cur.peek()
+            if tok2 is not None and tok2.kind == "str":
+                mask = Str(cur.next().value)
+            cmd = FilesCmd(keyword, number, name, DiskExpr(folder, mask))
+        else:
+            cmd = FilesCmd(keyword, number, name, cur.set_tail(tok.value))
     elif keyword == "PARSE":
         expr = cur.expr()
         cmd = ParseCmd(keyword, number, expr, cur.string("vzor, např. \"{zakazka}_{dil}.nc\""))
-    elif keyword in ("COPY", "ZIP", "MIRROR"):
+    elif keyword in ("COPY", "MOVE", "ZIP", "MIRROR"):
         src = cur.set_expr()
         cur.expect_word("TO", f"{keyword} co TO kam")
         dest = cur.expr()
-        mapping, rename = cur.mapping(allow_name=keyword == "COPY")
-        if keyword == "COPY":
+        mapping, rename = cur.mapping(allow_name=keyword in ("COPY", "MOVE"))
+        if keyword in ("COPY", "MOVE"):  # MOVE = COPY a smazání zdroje
             cmd = CopyCmd(keyword, number, src, dest, mapping, rename)
         elif keyword == "ZIP":
             cmd = ZipCmd(keyword, number, src, dest, mapping)
@@ -847,8 +882,27 @@ def _parse_simple(keyword: str, cur: _Line, number: int):
         folder = cur.expr()
         old = cur.expr()
         cmd = ReplaceNamesCmd(keyword, number, folder, old, cur.expr())
-    elif keyword in ("LOG", "STOP"):
+    elif keyword in ("LOG", "STOP", "SHOW"):
         cmd = MessageCmd(keyword, number, cur.expr())
+    elif keyword == "NOTE":
+        cmd = NoteCmd(keyword, number, cur.expr())
+        while not cur.at_end():
+            if cur.word("FOR"):
+                cmd.targets.append(cur.set_expr())
+                while cur.op(","):
+                    cmd.targets.append(cur.set_expr())
+            elif cur.word("TO"):
+                cmd.recipients.append(cur.expr())
+                while cur.op(","):
+                    cmd.recipients.append(cur.expr())
+            else:
+                raise cur.error('NOTE "text" [FOR soubor, …] [TO "login", …]')
+    elif keyword == "MESSAGE":
+        cur.expect_word("TO", 'MESSAGE TO "login", … "text"')
+        recipients = [cur.expr()]
+        while cur.op(","):
+            recipients.append(cur.expr())
+        cmd = SendCmd(keyword, number, recipients, cur.expr())
     elif keyword == "EXIT":
         cmd = ExitCmd(keyword, number)
     elif keyword == "ACTIVATE":

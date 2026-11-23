@@ -2058,6 +2058,17 @@ class ProjectManager:
                      for f in db.active_files().values()]
         return sorted(files, key=lambda f: f.path.lower())
 
+    def project_script_files(self, name: str) -> list[ScriptFile]:
+        """Množina project_files ve skriptu: všechny soubory projektu na serveru (beze změny);
+        složka „Jen místně“ = místní soubory jako nové."""
+        server = self.server_dir(name)
+        if not db_path(server).exists():
+            return sorted((ScriptFile(p, ADDED) for p in self.local_files(name)), key=lambda f: f.path.lower())
+        with ProjectDB.for_project(server) as db:
+            files = [ScriptFile(f.path, UNCHANGED, f.file_id, sha256=f.sha256, size=f.size)
+                     for f in db.active_files().values()]
+        return sorted(files, key=lambda f: f.path.lower())
+
     def manual_script_files(self, name: str, scopes: list[str]) -> list[ScriptFile]:
         """Vstup ručně spuštěného skriptu: soubory projektu v označených složkách (i podsložkách)
         / označené soubory ('' = celý projekt), se stavem jako při odevzdání (moje změny
@@ -2143,10 +2154,13 @@ class ProjectManager:
                           size=sf.size)
 
     def adopt_script_outputs(self, name: str, before: UploadPlan, selected: set[str] | None,
-                             progress: Progress | None = None, activated: Iterable[str] = ()
+                             progress: Progress | None = None, activated: Iterable[str] = (),
+                             assignments: dict | None = None
                              ) -> tuple[UploadPlan, set[str] | None, list[str]]:
         """Po bloku BEFORE: soubory, které skript v místní kopii vytvořil nebo přepsal, a soubory,
-        které aktivoval (activated – ACTIVATE / potvrzený zápis), se přidají k odevzdání.
+        které aktivoval (activated – ACTIVATE / potvrzený zápis), se přidají k odevzdání; soubory,
+        které smazal nebo přesunul (DELETE, MOVE, RENAME), se odevzdají jako smazané / přesunuté
+        (assignments se doplní o rozpoznané přesuny – volby z dialogu zůstanou).
         Změněný soubor, který nemám zamčený (např. ho změnil program přes RUN), se neodevzdá –
         odevzdání se nespustí (SyncError).
         Vrací (nový plán, výběr k odevzdání, cesty souborů od skriptu)."""
@@ -2164,11 +2178,16 @@ class ProjectManager:
                             "neodevzdalo:\n" + "\n".join(details[:15])
                             + "\n\nSoubor nejdřív aktivujte ve skriptu příkazem ACTIVATE.")
         activated = [p for p in activated if p in same or p in modified]
+        gone = [bf for bf in plan.missing if bf.path in old]  # smazal / přesunul skript
+        if assignments is not None:
+            for key, target in plan.default_assignments().items():
+                assignments.setdefault(key, target)
         if selected is not None:
             selected = set(selected) | {new_key(p) for p in touched if p in new_paths} \
                 | {modified[p] for p in touched if p in modified} \
-                | {modified.get(p) or same[p] for p in activated}
-        return plan, selected, sorted(set(touched) | set(activated))
+                | {modified.get(p) or same[p] for p in activated} \
+                | {bf.file_id for bf in gone}
+        return plan, selected, sorted(set(touched) | set(activated) | {bf.path for bf in gone})
 
     def record_mirror_targets(self, name: str, res, label: str, server_id: str,
                               server_name: str) -> None:

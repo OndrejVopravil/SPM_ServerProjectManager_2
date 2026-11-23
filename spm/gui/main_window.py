@@ -1041,7 +1041,11 @@ class MainWindow(QMainWindow):
                 i = self.tabs.addTab("")
                 self._style_tab(i, ws)
                 self.tabs.setTabData(i, ws["id"])
-                if ws.get("folder_root"):
+                if ws.get("system"):
+                    self.tabs.setTabToolTip(i, "Tento počítač – libovolné úložiště (i nově "
+                                               "připojené USB), bez nastavování")
+                    self.tabs.setTabIcon(i, self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon))
+                elif ws.get("folder_root"):
                     self.tabs.setTabToolTip(i, f"Složka: {ws['folder_root']}")
                     self.tabs.setTabIcon(i, self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon))
                 else:
@@ -1170,7 +1174,7 @@ class MainWindow(QMainWindow):
     def protected_zones(self) -> ProtectedZones:
         """Složky spolupráce (chráněné v záložkách Složka) – podle aktuálních záložek."""
         key = tuple((w["id"], w.get("server_root"), w.get("local_root"), w.get("name"))
-                    for w in self.app_settings.workspaces if not w.get("folder_root"))
+                    for w in self.app_settings.workspaces if not w.get("folder_root") and not w.get("system"))
         if getattr(self, "_zones_key", None) != key:
             self._zones_key = key
             self._zones = ProtectedZones.from_workspaces(self.app_settings.workspaces)
@@ -1214,16 +1218,31 @@ class MainWindow(QMainWindow):
                 self._show_page()
                 self._update_status_bar()
 
+    def _tab_menu_items(self, ws_id: str) -> dict[str, bool]:
+        """Které položky menu záložky jsou pro ni dostupné. Systémová záložka „Tento počítač“
+        (pevný název, žádná složka k nastavení, nejde odebrat) nemá rename/settings/remove."""
+        system = bool(self.app_settings.workspace(ws_id).get("system"))
+        return {
+            "rename": not system,
+            "settings": not system,
+            "storage_archive": not self.app_settings.view(ws_id).is_folder,
+            "remove": not system,
+        }
+
     def _tab_menu(self, pos) -> None:
         index = self.tabs.tabAt(pos)
         if index < 0:
             return
         ws_id = self.tabs.tabData(index)
+        items = self._tab_menu_items(ws_id)
         menu = QMenu(self)
-        act_rename = menu.addAction("Přejmenovat záložku…")
-        act_settings = menu.addAction("Nastavení složek…")
+        act_rename = act_settings = None
+        if items["rename"]:
+            act_rename = menu.addAction("Přejmenovat záložku…")
+        if items["settings"]:
+            act_settings = menu.addAction("Nastavení složek…")
         act_storage = act_archive = None
-        if not self.app_settings.view(ws_id).is_folder:
+        if items["storage_archive"]:
             act_storage = menu.addAction("Zálohy a koš na serveru…")
             act_archive = menu.addAction("Archiv projektů…")
         colors = menu.addMenu("Barva záložky")
@@ -1234,14 +1253,16 @@ class MainWindow(QMainWindow):
             act.setChecked(key == current_color)
             act.triggered.connect(lambda _=False, k=key: self.set_tab_color(ws_id, k))
         menu.addSeparator()
-        act_remove = menu.addAction("Odebrat záložku…")
-        act_remove.setEnabled(len(self.app_settings.workspaces) > 1)
+        act_remove = None
+        if items["remove"]:
+            act_remove = menu.addAction("Odebrat záložku…")
+            act_remove.setEnabled(len(self.app_settings.workspaces) > 1)
         menu.addSeparator()
         menu.addAction("Přidat záložku…").triggered.connect(lambda: self.add_workspace())
         chosen = menu.exec(self.tabs.mapToGlobal(pos))
-        if chosen is act_rename:
+        if act_rename is not None and chosen is act_rename:
             self.rename_workspace(ws_id)
-        elif chosen is act_settings:
+        elif act_settings is not None and chosen is act_settings:
             if self.app_settings.view(ws_id).is_folder:
                 self.change_folder(ws_id)
                 return
@@ -1256,11 +1277,13 @@ class MainWindow(QMainWindow):
             if ws_id != self.settings.workspace_id:
                 self.switch_workspace(ws_id)
             self.show_storage(whole_server=True)
-        elif chosen is act_remove:
+        elif act_remove is not None and chosen is act_remove:
             self.remove_workspace(ws_id)
 
     def rename_workspace(self, ws_id: str) -> None:
         ws = self.app_settings.workspace(ws_id)
+        if ws.get("system"):  # „Tento počítač“ – pevný název
+            return
         name, ok = QInputDialog.getText(self, "Přejmenovat záložku", "Nový název záložky:",
                                         QLineEdit.EchoMode.Normal, ws["name"])
         name = name.strip()
@@ -1271,7 +1294,7 @@ class MainWindow(QMainWindow):
 
     def remove_workspace(self, ws_id: str) -> None:
         ws = self.app_settings.workspace(ws_id)
-        if len(self.app_settings.workspaces) <= 1:
+        if len(self.app_settings.workspaces) <= 1 or ws.get("system"):  # „Tento počítač“ nejde odebrat
             return
         if int(self.settings.ui.get(f"activated.{ws_id}") or 0):
             QMessageBox.warning(self, "Odebrat záložku",
@@ -1974,7 +1997,8 @@ class MainWindow(QMainWindow):
             self.refresh()
             if res.external:
                 msg += "\n\n" + format_external(res.external)
-            if not self.run_take_scripts(p.name, paths, "Převzít", msg, warn=bool(res.external)):
+            if not self.run_take_scripts(p.name, paths, "Převzít", msg, warn=bool(res.external),
+                                         first_take=True):
                 if res.external:
                     QMessageBox.warning(self, "Převzít", msg)
                 else:
@@ -2208,9 +2232,11 @@ class MainWindow(QMainWindow):
                     session.abort()
                     return None, []
                 cur_plan, cur_selected, added = self.pm.adopt_script_outputs(
-                    plan.name, plan, selected, progress, activated=session.interp.activated)
+                    plan.name, plan, selected, progress, activated=session.interp.activated,
+                    assignments=assignments)
             res = self.pm.upload(cur_plan, assignments, comment, cur_selected, end_session,
-                                 progress=progress, notes=notes, keep_local=bool(self.settings.scripts))
+                                 progress=progress, notes=notes,
+                                 keep_local=bool(script_store.submit_scripts(self.settings)))
             return res, added
 
         def failed(_message: str) -> None:
@@ -2245,7 +2271,7 @@ class MainWindow(QMainWindow):
                         "nezachovala v zálohách, nahrála se rovnou vaše upravená verze:\n  "
                         + "\n  ".join(res.lost_versions[:15]))
             if added:
-                msg += ("\n\nSkript (BEFORE) přidal k odevzdání:\n  " + "\n  ".join(added[:15])
+                msg += ("\n\nSkript (BEFORE) změnil v odevzdání:\n  " + "\n  ".join(added[:15])
                         + ("\n  …" if len(added) > 15 else ""))
             self._reload_notes_window(plan.name)
             if res.script_files is None:  # odevzdání bez změn – skripty neběží
@@ -2288,7 +2314,7 @@ class MainWindow(QMainWindow):
     def _before_session(self, name: str, action: str, files: list[ScriptFile], comment: str,
                         title: str):
         """Skripty záložky pro odevzdání: None = žádné, False = chyba (odevzdání se nespustí)."""
-        if not self.settings.scripts:
+        if not script_store.submit_scripts(self.settings):
             return None
         scripts, load_error = self.load_tab_scripts()
         if load_error:
@@ -2436,9 +2462,10 @@ class MainWindow(QMainWindow):
                 if not session.run_before():
                     session.abort()
                     return None, []
-                added = [x for x in self.pm.local_files(p.name) if x not in set(files)]
+                existing = self.pm.local_files(p.name)  # BEFORE mohl soubory i smazat / přesunout
+                added = [x for x in existing if x not in set(files)]
                 if selected is not None:
-                    selected += added
+                    selected = [x for x in selected if x in set(existing)] + added
             return self.pm.publish(p.name, comment, selected, progress=progress), added
 
         def failed(_message: str) -> None:
@@ -2547,8 +2574,15 @@ class MainWindow(QMainWindow):
         for title, dry in (("Spustit skript", False), ("Vyzkoušet skript (nic nezapíše)", True)):
             sub = menu.addMenu(title)
             sub.setEnabled(can)
+            groups: dict[tuple, QMenu] = {}
             for script in scripts:
-                act = sub.addAction(script.title + ("  (síťový)" if script.network else ""))
+                parent = sub
+                for i in range(len(script.groups)):  # popisek „Výroba/Export“ = podnabídka Výroba
+                    key = tuple(g.lower() for g in script.groups[:i + 1])
+                    if key not in groups:
+                        groups[key] = parent.addMenu(script.groups[i])
+                    parent = groups[key]
+                act = parent.addAction(script.title + ("  (síťový)" if script.network else ""))
                 act.triggered.connect(self._in(pane, lambda _=False, s=script, d=dry:
                                                self.run_manual_script(p.name, s, scopes, d)))
         if not can:
@@ -2574,10 +2608,11 @@ class MainWindow(QMainWindow):
         folder = folders.pop() if len(folders) == 1 else ""
         pm = self.pm
         self.run_local_scripts(name, MANUAL, [(script.name, text)], lambda: pm.manual_script_files(name, scopes),
-                               title, folder=folder, dry=dry, record=not p.local_only)
+                               title, folder=folder, dry=dry, record=not p.local_only, selected=scopes,
+                               preset=dict(script.vars))
 
     def run_take_scripts(self, name: str, paths: list[str], title: str, summary: str,
-                         warn: bool = False) -> bool:
+                         warn: bool = False, first_take: bool = False) -> bool:
         """Po Převzít: místní skripty záložky označené „Po převzetí“ nad převzatými soubory.
         Vrací False, když žádné nejsou (výsledek převzetí pak ukáže volající)."""
         names = script_store.take_scripts(self.settings)
@@ -2586,23 +2621,25 @@ class MainWindow(QMainWindow):
         scripts = []
         for script in names:
             try:
-                scripts.append((script, script_store.load_script(script)))
+                scripts.append((script, script_store.load_named(script, self.pm.server_root)))
             except OSError as e:
                 QMessageBox.warning(self, title, summary + f"\n\nSkript {script} nelze načíst – skripty po "
                                     f"převzetí se nespustily:\n{e}")
                 return True
         pm = self.pm
         self.run_local_scripts(name, TAKE, scripts, lambda: pm.taken_script_files(name, paths), title,
-                               summary=summary, warn=warn)
+                               summary=summary, warn=warn, first_take=first_take)
         return True
 
     def run_local_scripts(self, name: str, action: str, scripts: list[tuple[str, str]], files,
                           title: str, folder: str = "", summary: str = "", dry: bool = False,
-                          record: bool = True, warn: bool = False) -> None:
+                          record: bool = True, warn: bool = False, selected: list[str] | None = None,
+                          first_take: bool = False, preset: dict | None = None) -> None:
         """Skripty mimo odevzdání (ručně / po převzetí) na pozadí: celé najednou, smí vytvářet a
         přepisovat soubory v místní kopii. files() = vstupní soubory (zjistí se na pozadí)."""
         pm, pane = self.pm, self.pane
         env = self.script_env(name, action, [], folder=folder)
+        env.selected, env.first_take = list(selected or []), first_take
         session = ScriptSession(env, scripts, dry=dry)
         if not session.ok:
             session.abort()
@@ -2610,6 +2647,8 @@ class MainWindow(QMainWindow):
                                 + "Skript obsahuje chybu – nespustil se:\n\n" + session.report.error)
             return
         script_names = [s for s, _ in scripts]
+        for script in script_names:  # proměnné z nastavení nabídky (např. stroj=DMU50)
+            session.vars.setdefault(script, {}).update({k.lower(): v for k, v in (preset or {}).items()})
 
         def work(progress=None) -> RunReport:
             env.files = files()
@@ -2653,11 +2692,11 @@ class MainWindow(QMainWindow):
     def load_tab_scripts(self) -> tuple[list[tuple[str, str]], str]:
         """Skripty záložky (název, text) v pořadí běhu; chyba = chybějící / nečitelný soubor."""
         scripts = []
-        for name in self.settings.scripts:
+        for name in script_store.submit_scripts(self.settings):  # místní, pak síťové pro všechny
             try:
-                scripts.append((name, script_store.load_script(name)))
+                scripts.append((name, script_store.load_named(name, self.pm.server_root)))
             except OSError as e:
-                return scripts, f"Skript {name} nelze načíst ({script_store.script_path(name)}): {e}"
+                return scripts, f"Skript {name} nelze načíst: {e}"
         return scripts, ""
 
     def run_commit_scripts(self, name: str, action: str, files: list[ScriptFile], comment: str,
@@ -2666,7 +2705,7 @@ class MainWindow(QMainWindow):
         """Po odevzdání spustí skripty záložky (session = pokračování po BEFORE; jinak nový běh,
         u opakování s proměnnými z BEFORE). Když selžou, uloží se nedokončený běh (spustí se
         znovu z nabídky projektu) a místní kopie se neuklidí."""
-        names = list(self.settings.scripts)
+        names = script_store.submit_scripts(self.settings)
         if session is None and (not names or not files):
             # bez skriptů se nic nezrcadlí – označení změněných souborů už neplatí
             clear_stale_marks(self.script_env(name, action, files, comment, commit_id), RunReport(), set())
@@ -2748,7 +2787,7 @@ class MainWindow(QMainWindow):
         if pending is None:
             QMessageBox.warning(self, "Spustit skripty znovu", "Záznam nedokončeného skriptu nelze přečíst.")
             return
-        names = list(self.settings.scripts)
+        names = script_store.submit_scripts(self.settings)
         if not names:
             QMessageBox.warning(self, "Spustit skripty znovu",
                                 "Záložka nemá vybrané žádné skripty (okno Skripty).")

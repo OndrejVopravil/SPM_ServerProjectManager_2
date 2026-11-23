@@ -1,6 +1,7 @@
 """Skripty odevzdání: jazyk, příkazy, MIRROR a napojení na odevzdání."""
 import json
 import re
+import shutil
 import stat
 import zipfile
 from datetime import datetime
@@ -952,7 +953,8 @@ def two_phases(e, script, selected=None, end_session=True, ui=None):
     session = ScriptSession(env, [("s.spm", script)])
     assert session.run_before(), session.report.text
     plan2, selected2, added = pm.adopt_script_outputs("058768", plan, selected,
-                                                      activated=session.interp.activated)
+                                                      activated=session.interp.activated,
+                                                      assignments=assignments)
     res = pm.upload(plan2, assignments, "zmena", selected2, end_session)
     session.run_after(res.script_files, res.commit_id)
     return session.report, res, added
@@ -1141,7 +1143,7 @@ def test_partial_submit_adds_created_file_to_selection(env):
 
 
 @pytest.mark.parametrize("script, message", [
-    ('BEFORE\n  DELETE "{LOCAL_DIR}/dily/A/1234_hridel.h"\nEND', "jen vytvářet a přepisovat"),
+    ('BEFORE\n  DELETE "{LOCAL_DIR}"\nEND', "Celou místní kopii"),
     ('BEFORE\n  WRITE "{LOCAL_DIR}/.spm/x.txt"\n  x\n  END\nEND', "servisní složky"),
     ('WRITE "{LOCAL_DIR}/x.txt"\nx\nEND', "jen v bloku BEFORE"),
     ('BEFORE\n  CALL "m"\nEND', "MIRROR nelze použít v BEFORE"),
@@ -1530,8 +1532,159 @@ def test_local_run_moves_own_files_but_not_others(env, monkeypatch):
     assert s.ok, s.report.text                                               # můj nový soubor
 
 
-def test_before_still_cannot_delete_in_local_copy(env):
-    local = activate_and_edit(env)
-    plan, session = before_session(env, 'BEFORE\n    DELETE "{LOCAL_DIR}/dily/nc_codes/E01.nc"\nEND\n')
-    assert not session.run_before() and "V bloku BEFORE lze" in session.report.error
-    assert (local / "dily/nc_codes/E01.nc").exists()
+def test_before_moves_and_deletes_own_files(env, monkeypatch):
+    """BEFORE smí přesunout / smazat vlastní soubory – odevzdají se jako přesun (historie zůstane)
+    a smazání; nepřevzatý soubor bez okna nelze."""
+    from spm import recycle
+    monkeypatch.setattr(recycle, "to_recycle_bin", lambda paths: [Path(x).unlink() for x in paths])
+    env.alice.activate("058768", lock_paths=["dily/nc_codes/E01.nc", "dily/nc_codes/popis.txt"])
+    local = env.alice.local_dir("058768")
+    write(local / "dily/nc_codes/E01.nc", "E01 v2")
+    with ProjectDB.for_project(env.o / "058768") as db:
+        e01 = db.active_files()["dily/nc_codes/E01.nc"].file_id
+    script = ('BEFORE\n    MOVE "{LOCAL_DIR}/dily/nc_codes/E01.nc" TO "{LOCAL_DIR}/dily/E01"\n'
+              '    DELETE "{LOCAL_DIR}/dily/nc_codes/popis.txt"\nEND\n'
+              'FOR f IN commit\n    LOG "C {f.path} {f.status}"\nEND\n')
+    report, res, added = two_phases(env, script, end_session=False)
+    assert report.ok, report.text
+    assert added == ["dily/E01/E01.nc", "dily/nc_codes/E01.nc", "dily/nc_codes/popis.txt"]
+    server = env.o / "058768"
+    assert (server / "dily/E01/E01.nc").read_text(encoding="utf-8") == "E01 v2"
+    assert not (server / "dily/nc_codes/E01.nc").exists() and not (server / "dily/nc_codes/popis.txt").exists()
+    with ProjectDB.for_project(server) as db:
+        assert db.active_files()["dily/E01/E01.nc"].file_id == e01             # stejný soubor – historie
+    assert "C dily/E01/E01.nc renamed" in report.log and "C dily/nc_codes/popis.txt deleted" in report.log
+    # nepřevzatý soubor (E02) bez okna – nic se neodevzdá
+    env.alice.activate("058768", lock_paths=[])     # odevzdáno vše -> práce skončila, znovu
+    plan, session = before_session(env, 'BEFORE\n    DELETE "{LOCAL_DIR}/dily/nc_codes/E02.nc"\nEND\n')
+    assert not session.run_before() and "nemáte ho převzatý" in session.report.error
+    assert (local / "dily/nc_codes/E02.nc").exists()
+
+
+# --- project_files, FILES … = DISK, MOVE, {FIRST_TAKE}, {SELECTED} (verze 0.1.31) -------------
+
+def test_project_files_set(env):
+    """project_files = celý projekt: soubory commit se svým stavem, ostatní beze změny."""
+    activate_and_edit(env)
+    plan = env.alice.plan_upload("058768")
+    e01 = next(bf.file_id for bf, _ in plan.modified)
+    script = ('BEFORE\n    FILES p = project_files "*.nc"\n'
+              '    FOR f IN p\n        LOG "P {f.path} {f.status}"\n    END\n'
+              '    LOG "commit {COUNT(commit)} project {COUNT(project_files)}"\nEND\n')
+    report, res, _ = two_phases(env, script, selected={e01})
+    assert report.ok, report.text
+    assert "P dily/nc_codes/E01.nc modified" in report.log
+    assert "P dily/nc_codes/E02.nc unchanged" in report.log and "P stare/nc_codes/X.nc unchanged" in report.log
+    assert "commit 1 project 5" in report.log
+    # vlastní proměnná stejného jména má přednost (starší skripty)
+    ok(run(env.make(), 'SET project_files = "x"\nLOG "{project_files}"'))
+
+
+def test_files_from_disk_folder(env):
+    """FILES … = DISK "složka" – soubory na disku (i v podsložkách), jen ke čtení a kopírování."""
+    src = env.tmp / "sablony"
+    write(src / "a.elt", "a")
+    write(src / "pod" / "b.elt", "b")
+    write(src / "pod" / "c.txt", "c")
+    out = env.tmp / "vystup"
+    script = (f'FILES s = DISK "{src.as_posix()}" "*.elt"\n'
+              'FOR f IN s\n    LOG "D {f.path} {f.name} {f.full}"\nEND\n'
+              f'COPY s TO "{out.as_posix()}"\n'
+              'UNZIP "{WORK}/neni.zip" TO "{WORK}/x"\n')
+    report = run(env.make(), script.replace('UNZIP "{WORK}/neni.zip" TO "{WORK}/x"\n', ""))
+    ok(report)
+    assert f"D pod/b.elt b.elt {src / 'pod' / 'b.elt'}" in report.log
+    assert files_in(out) == ["a.elt", "pod/b.elt"]
+    ok(run(env.make(), 'ZIP commit "*.nc" TO "{WORK}/x.zip"\nUNZIP "{WORK}/x.zip" TO "{WORK}/r"\n'
+                       'FILES r = DISK "{WORK}/r"\nIF COUNT(r) != 3\n    STOP "chybí"\nEND\n'))
+    report = run(env.make(), f'FILES s = DISK "{src.as_posix()}"\nMIRROR s TO "{{TAB:Výroba}}"\n')
+    assert not report.ok and "jen soubory projektu" in report.error
+    report = run(env.make(), f'FILES s = DISK "{(env.tmp / "neni").as_posix()}"\n')
+    assert not report.ok and "neexistuje" in report.error
+    ok(run(env.make(), 'SET disk = 1\nSET move = 2\nLOG "{disk}{move}"'))   # stará jména proměnných
+
+
+def test_move_command(env, monkeypatch):
+    from spm import recycle
+    monkeypatch.setattr(recycle, "to_recycle_bin", lambda paths: [
+        (shutil.rmtree(p) if Path(p).is_dir() else Path(p).unlink()) for p in paths])
+    env.alice.activate("058768", lock_paths=["dily/nc_codes/E01.nc"])
+    local = env.alice.local_dir("058768")
+    files = env.alice.manual_script_files("058768", ["dily/nc_codes/"])
+    s = local_run(env, 'FILES nc = commit "{FOLDER}/E01.nc"\nFOR f IN nc\n'
+                       '    MOVE f TO "{LOCAL_DIR}/{f.dir}/{f.stem}" FLAT\nEND\n',
+                  files=files, folder="dily/nc_codes/")
+    assert s.ok, s.report.text
+    assert (local / "dily/nc_codes/E01/E01.nc").is_file() and not (local / "dily/nc_codes/E01.nc").exists()
+    # nepřevzatý soubor: zeptá se a převezme (jako zápis)
+    s = local_run(env, 'MOVE "{LOCAL_DIR}/dily/nc_codes/E02.nc" TO "{LOCAL_DIR}/dily/nc_codes/E02"\n',
+                  ui=FakeUI(ask=False))
+    assert not s.ok and "nemáte ho převzatý" in s.report.error and (local / "dily/nc_codes/E02.nc").exists()
+    s = local_run(env, 'MOVE "{LOCAL_DIR}/dily/nc_codes/E02.nc" TO "{LOCAL_DIR}/dily/nc_codes/E02"\n',
+                  ui=FakeUI(ask=True))
+    assert s.ok, s.report.text
+    assert s.interp.activated == ["dily/nc_codes/E02.nc"] and (local / "dily/nc_codes/E02/E02.nc").is_file()
+    # složka z {WORK} ven a cíl ve zdroji
+    out = env.tmp / "predani"
+    s = local_run(env, f'WRITE "{{WORK}}/exp/a.txt"\n    a\nEND\nMOVE "{{WORK}}/exp" TO "{out.as_posix()}"\n'
+                       'IF EXISTS "{WORK}/exp"\n    STOP "zůstalo"\nEND\n')
+    assert s.ok, s.report.text
+    assert (out / "a.txt").is_file()
+    s = local_run(env, 'WRITE "{WORK}/exp/a.txt"\n    a\nEND\nMOVE "{WORK}/exp" TO "{WORK}/exp/pod"\n')
+    assert not s.ok and "leží ve zdroji" in s.report.error
+    # po nahrání v místní kopii nejde (soubory jsou odevzdané)
+    report = run(env.make(), 'MOVE "{LOCAL_DIR}/dily/nc_codes/E01/E01.nc" TO "{LOCAL_DIR}/x"\n')
+    assert not report.ok and "nesmí skript zapisovat" in report.error
+
+
+def test_first_take_and_selected_variables(env):
+    env.alice.activate("058768", lock_paths=[])
+    e = env.make([], action="take", comment="", commit_id=None)
+    e.first_take = True
+    s = ScriptSession(e, [("r.spm", 'LOG "first={FIRST_TAKE} sel={SELECTED}"')])
+    s.run_local()
+    assert "first=1 sel=" in s.report.log
+    e = env.make([], action="manual", comment="", commit_id=None)
+    e.selected = ["dily/", "vykres.pdf"]
+    s = ScriptSession(e, [("r.spm", 'LOG "first={FIRST_TAKE} sel={SELECTED}"')])
+    s.run_local()
+    assert "first=0 sel=dily; vykres.pdf" in s.report.log
+
+
+def test_show_note_and_message(env):
+    """SHOW = informační okno, NOTE = poznámka SPM (k souborům, pro adresáta), MESSAGE = vzkaz."""
+    from spm import messages as msgs
+    from spm import notes as notes_mod
+
+    class ShowUI(FakeUI):
+        def __init__(self):
+            super().__init__()
+            self.shown = []
+
+        def show(self, title, text):
+            self.shown.append(text)
+
+    ui = ShowUI()
+    e = env.make()
+    e.ui = ui
+    script = ('SHOW "Hotovo {PROJECT}"\n'
+              'FILES nc = commit "dily/nc_codes/*.nc"\n'
+              'NOTE "Zkontrolovat NC" FOR nc TO "bob"\n'
+              'NOTE "Celý projekt"\n'
+              'MESSAGE TO "bob", "jana" "Projekt {PROJECT} předán"\n')
+    report = run(e, script, dry=True)
+    ok(report)
+    assert ui.shown == ["Hotovo 058768"]
+    assert notes_mod.read_notes(env.o / "058768") == []                # zkouška nic neuloží
+    report = run(e, script)
+    ok(report)
+    notes = notes_mod.read_notes(env.o / "058768")
+    assert sorted(n.text for n in notes) == ["Celý projekt", "Zkontrolovat NC"]
+    nc_note = next(n for n in notes if n.text == "Zkontrolovat NC")
+    assert nc_note.recipient == "bob" and sorted(nc_note.targets) == ["dily/nc_codes/E01.nc", "dily/nc_codes/E02.nc"]
+    (m,) = msgs.MessageStore(env.o).load()
+    assert [p.login for p in m.recipients] == ["bob", "jana"] and m.projects[0]["name"] == "058768"
+    ok(run(env.make(), 'SHOW "bez okna"'))                             # bez okna jen do záznamu
+    ok(run(env.make(), 'SET note = 1\nSET message = 2\nSET show = 3\nLOG "{note}{message}{show}"'))
+    report = run(env.make(), 'MESSAGE TO "" "x"')
+    assert not report.ok and "chybí adresát" in report.error

@@ -512,7 +512,7 @@ def test_before_file_is_submitted_with_upload(window, monkeypatch):
     use_script(window, BEFORE_ZIP)
     local = confirm_upload(window, monkeypatch)
     text, details = window.shown[-1]
-    assert "Skript (BEFORE) přidal k odevzdání:\n  Export/058768.zip" in text
+    assert "Skript (BEFORE) změnil v odevzdání:\n  Export/058768.zip" in text
     assert "Skripty proběhly" in text and "== zrcadlo.spm – BEFORE ==" in details
     assert (window.o / "058768" / "Export" / "058768.zip").exists()
     assert files_in(window.w / "058768") == ["Export/058768.zip"]
@@ -758,7 +758,7 @@ def test_network_manual_scripts_from_shared_config(window):
 def test_take_scripts_run_after_take(window, monkeypatch):
     """Po Převzít se spustí skripty „Po převzetí“ nad převzatými soubory (bez ohledu na
     Nestahovat neaktivované soubory) a smí zapisovat do místní kopie."""
-    store.save_script("prevzeti.spm", 'FOR f IN commit\n    LOG "prevzato {f.path}"\nEND\n'
+    store.save_script("prevzeti.spm", 'LOG "prvni={FIRST_TAKE}"\nFOR f IN commit\n    LOG "prevzato {f.path}"\nEND\n'
                                       'WRITE "{LOCAL_DIR}/prevzato.txt"\n    {ACTION} {COUNT(commit)}\nEND\n')
     store.set_triggers(window.settings, "prevzeti.spm", take=True)
     store.save_script("jen_odevzdani.spm", 'STOP "nemá běžet"')            # jen při odevzdání
@@ -770,13 +770,13 @@ def test_take_scripts_run_after_take(window, monkeypatch):
     window.take("dily/nc_codes/E01.nc")                                  # první převzetí = aktivace
     text, details = window.shown[-1]
     assert "byl stažen" in text and "Skripty po převzetí proběhly: prevzeti" in text
-    assert "prevzato dily/nc_codes/E01.nc" in details and "E02" not in details
+    assert "prevzato dily/nc_codes/E01.nc" in details and "E02" not in details and "prvni=1" in details
     local = window.pm.local_dir("058768")
     assert (local / "prevzato.txt").read_text(encoding="utf-8").strip() == "take 1"
     select_project(window)
     window.take("dily/nc_codes/E02.nc")                                  # další převzetí
     assert "Převzato k úpravě: 1" in window.shown[-1][0]
-    assert "prevzato dily/nc_codes/E02.nc" in window.shown[-1][1]
+    assert "prevzato dily/nc_codes/E02.nc" in window.shown[-1][1] and "prvni=0" in window.shown[-1][1]
     with ProjectDB.for_project(window.o / "058768") as db:
         assert [r["action"] for r in db.script_runs()] == ["take", "take"]
 
@@ -793,7 +793,7 @@ def test_scripts_dialog_triggers(window):
     dlg.edit_label.editingFinished.emit()
     dlg.chk_take.setChecked(True)
     assert store.triggers(window.settings, "a.spm") == {"take": True, "manual": True,
-                                                         "label": "Moje A", "mask": ""}
+                                                         "label": "Moje A", "mask": "", "vars": ""}
     dlg._rename_in_tabs("a.spm", "b.spm")
     assert "a.spm" not in window.settings.script_triggers
     assert store.triggers(window.settings, "b.spm")["label"] == "Moje A"
@@ -811,3 +811,78 @@ def test_history_shows_script_runs_without_commit(window):
         first = dlg.commits[0]
         assert first["kind"] == "script-run" and "Skript spuštěný ručně: seznam – v pořádku" in first["comment"]
         dlg.deleteLater()
+
+
+# --- proměnné a skupiny v nabídce, síťové skripty pro všechny (verze 0.1.31) ---------------
+
+def test_manual_script_variables_and_groups(window):
+    """Jeden síťový skript víckrát v nabídce s jinými proměnnými; „Výroba/…“ = podnabídka;
+    místní skript s proměnnými z okna Skripty."""
+    from PySide6.QtWidgets import QMenu
+    net = store.network_dir(window.o)
+    store.save_script("export.spm", 'LOG "stroj={stroj}"\n', net)
+    window.settings.manual_scripts = sc.parse(json.dumps({"manual_scripts": [
+        {"name": "export", "label": "Výroba/Export DMU50", "vars": {"stroj": "DMU50"}},
+        {"name": "export", "label": "Výroba/Export DMU80", "vars": {"stroj": "DMU80"}}]}))["manual_scripts"]
+    store.save_script("lok.spm", 'LOG "lok={kolik}"\n')
+    store.set_triggers(window.settings, "lok.spm", manual=True, vars="kolik=3; x = y")
+    assert store.parse_vars("kolik=3; x = y") == (("kolik", "3"), ("x", "y"))
+    window.pm.activate("058768", lock_paths=[])
+    select_project(window)
+    menu = QMenu()
+    window.add_script_menu(menu, ["dily/"])
+    run = [a.menu() for a in menu.actions() if a.menu()][0]
+    group = next(a.menu() for a in run.actions() if a.menu())
+    assert group.title() == "Výroba"
+    assert [a.text() for a in group.actions()] == ["Export DMU50  (síťový)", "Export DMU80  (síťový)"]
+    group.actions()[1].trigger()
+    assert "stroj=DMU80" in window.shown[-1][1]
+    lok = next(a for a in run.actions() if a.text() == "lok")
+    lok.trigger()
+    assert "lok=3" in window.shown[-1][1]
+
+
+def test_network_scripts_for_everyone_on_submit_and_take(window, monkeypatch):
+    """spm_config.json: submit_scripts / take_scripts – síťové skripty spouštěné všem bez
+    místního nastavení (po místních)."""
+    net = store.network_dir(window.o)
+    store.save_script("predani.spm", 'LOG "sit {ACTION} {COUNT(commit)}"\n', net)
+    values = sc.parse(json.dumps({"submit_scripts": ["predani"], "take_scripts": ["predani.spm"]}))
+    assert values["submit_scripts"] == ["predani"]
+    with pytest.raises(sc.SharedConfigError):
+        sc.parse(json.dumps({"submit_scripts": "predani"}))
+    sc.apply(window.settings, values)
+    use_script(window, 'LOG "mistni"\n', name="mistni.spm")
+    assert store.submit_scripts(window.settings) == ["mistni.spm", "SERVER/predani.spm"]
+    assert store.take_scripts(window.settings) == ["SERVER/predani.spm"]
+    deactivate_with_change(window)
+    text, details = window.shown[-1]
+    assert "Skripty proběhly: mistni.spm, SERVER/predani.spm" in text
+    assert details.index("mistni") < details.index("sit deactivate 3")
+    select_project(window)
+    monkeypatch.setattr(window, "_exec_dialog", lambda dlg, key: True)
+    window.take("vykres.pdf")
+    assert "sit take 1" in window.shown[-1][1]
+    (net / "predani.spm").unlink()                                       # chybí -> selže, data odevzdaná
+    local = window.pm.local_dir("058768")
+    write(local / "vykres.pdf", "pdf v2")
+    plan = window.pm.plan_upload("058768")
+    res = window.pm.upload(plan, plan.default_assignments(), "zmena", None, True, keep_local=True)
+    window.run_commit_scripts("058768", "deactivate", res.script_files, "zmena", res.commit_id,
+                              res.cleanup_pending, "Deaktivace", "")
+    assert "SKRIPT SELHAL" in window.shown[-1][0] and "SERVER/predani.spm" in window.shown[-1][0]
+
+
+def test_before_move_through_window(window, monkeypatch):
+    """Odevzdání přes okno: BEFORE přesune soubor -> na serveru přesun se stejnou historií."""
+    from spm import recycle
+    monkeypatch.setattr(recycle, "to_recycle_bin", lambda paths: [Path(x).unlink() for x in paths])
+    use_script(window, 'BEFORE\n    MOVE "{LOCAL_DIR}/vykres.pdf" TO "{LOCAL_DIR}/Vykresy"\nEND\n')
+    with ProjectDB.for_project(window.o / "058768") as db:
+        fid = db.active_files()["vykres.pdf"].file_id
+    confirm_upload(window, monkeypatch)
+    text, _ = window.shown[-1]
+    assert "Skript (BEFORE) změnil v odevzdání" in text and "Vykresy/vykres.pdf" in text
+    with ProjectDB.for_project(window.o / "058768") as db:
+        files = db.active_files()
+    assert "vykres.pdf" not in files and files["Vykresy/vykres.pdf"].file_id == fid

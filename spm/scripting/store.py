@@ -114,58 +114,101 @@ def delete_script(name: str, folder: Path | None = None) -> None:
 # (Settings.manual_scripts). Jazyk skriptů se kvůli tomu nemění – starší verze SPM o těchto
 # událostech nevědí, a tak takové skripty nespouštějí.
 
+NETWORK_PREFIX = "SERVER/"  # síťový skript záložky v seznamu skriptů (jako CALL SERVER)
+
+
 @dataclass(frozen=True)
 class ManualScript:
     """Skript nabízený ručně (pravým tlačítkem ve stromu projektu)."""
     name: str               # soubor skriptu (x.spm)
-    label: str = ""         # popisek v nabídce ('' = název bez přípony)
+    label: str = ""         # popisek v nabídce ('' = název bez přípony); „Výroba/Export“ = podnabídka
     mask: str = ""          # kde se nabízí – maska cesty složky / souboru ('' = všude)
     network: bool = False   # síťový skript záložky (spm_config.json), jinak místní
+    vars: tuple = ()        # proměnné nastavené před spuštěním: ((název, hodnota), …)
 
     @property
     def title(self) -> str:
-        return self.label or self.name.removesuffix(SCRIPT_EXT)
+        """Popisek bez skupiny (poslední část za „/“)."""
+        return (self.label or self.name.removesuffix(SCRIPT_EXT)).rpartition("/")[2].strip()
+
+    @property
+    def groups(self) -> list[str]:
+        """Podnabídky z popisku „Výroba/NC/Export“ -> ["Výroba", "NC"]."""
+        return [g.strip() for g in self.label.split("/")[:-1] if g.strip()] if self.label else []
 
     def folder(self, server_root: str | Path) -> Path | None:
         return network_dir(Path(server_root)) if self.network else None
 
 
 def triggers(settings, name: str) -> dict:
-    """Nastavení skriptu mimo odevzdání: {"take", "manual", "label", "mask"}."""
+    """Nastavení skriptu mimo odevzdání: {"take", "manual", "label", "mask", "vars"}."""
     data = settings.script_triggers.get(name) or {}
     return {"take": bool(data.get("take")), "manual": bool(data.get("manual")),
-            "label": str(data.get("label") or ""), "mask": str(data.get("mask") or "")}
+            "label": str(data.get("label") or ""), "mask": str(data.get("mask") or ""),
+            "vars": str(data.get("vars") or "")}
 
 
 def set_triggers(settings, name: str, **values) -> None:
     data = {**triggers(settings, name), **values}
-    if data["take"] or data["manual"] or data["label"] or data["mask"]:
+    if any(data.values()):
         settings.script_triggers[name] = data
     else:
         settings.script_triggers.pop(name, None)
 
 
+def parse_vars(text: str) -> tuple:
+    """Proměnné ručního skriptu z textu „stroj=DMU50; verze=2“ -> (("stroj", "DMU50"), …)."""
+    result = []
+    for part in text.replace("\n", ";").split(";"):
+        name, sep, value = part.partition("=")
+        if sep and name.strip():
+            result.append((name.strip(), value.strip()))
+    return tuple(result)
+
+
+def network_name(name: str) -> str:
+    return NETWORK_PREFIX + normalize_name(name)
+
+
+def load_named(name: str, server_root: str | Path) -> str:
+    """Text skriptu ze seznamu skriptů: místní název, nebo „SERVER/x.spm“ (síťový skript záložky)."""
+    if name.startswith(NETWORK_PREFIX):
+        return load_script(name[len(NETWORK_PREFIX):], network_dir(Path(server_root)))
+    return load_script(name)
+
+
+def submit_scripts(settings) -> list[str]:
+    """Skripty spouštěné při odevzdání: místní zaškrtnuté u záložky (v pořadí), pak síťové
+    určené pro všechny v spm_config.json (submit_scripts)."""
+    return list(settings.scripts) + [network_name(n) for n in settings.submit_scripts
+                                     if not validate_name(normalize_name(n))]
+
+
 def take_scripts(settings) -> list[str]:
-    """Místní skripty spouštěné po převzetí – v pořadí běhu jako při odevzdání, ostatní podle
-    názvu."""
+    """Skripty spouštěné po převzetí: místní (v pořadí běhu jako při odevzdání, ostatní podle
+    názvu), pak síťové pro všechny ze spm_config.json (take_scripts)."""
     existing = list_scripts()
     names = [n for n in settings.scripts if n in existing]
     names += [n for n in existing if n not in names]
-    return [n for n in names if triggers(settings, n)["take"]]
+    return [n for n in names if triggers(settings, n)["take"]] + \
+        [network_name(n) for n in settings.take_scripts if not validate_name(normalize_name(n))]
 
 
 def manual_scripts(settings) -> list[ManualScript]:
-    """Skripty nabízené ručně: místní (zaškrtnuté u záložky) a síťové ze spm_config.json."""
+    """Skripty nabízené ručně: místní (zaškrtnuté u záložky) a síťové ze spm_config.json –
+    stejný síťový skript může být v nabídce víckrát s jinými proměnnými."""
     result = []
     for name in list_scripts():
         t = triggers(settings, name)
         if t["manual"]:
-            result.append(ManualScript(name, t["label"], t["mask"]))
+            result.append(ManualScript(name, t["label"], t["mask"], vars=parse_vars(t["vars"])))
     for item in settings.manual_scripts:
         name = normalize_name(str(item.get("name") or ""))
         if not validate_name(name):
+            values = item.get("vars") or {}
             result.append(ManualScript(name, str(item.get("label") or ""), str(item.get("mask") or ""),
-                                       network=True))
+                                       network=True,
+                                       vars=tuple((str(k), str(v)) for k, v in values.items())))
     return result
 
 

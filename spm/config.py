@@ -63,6 +63,9 @@ class Settings:
     local_root: str = ""
     # záložka „Složka“: obyčejná složka mimo spolupráci (např. Data); prázdné = záložka projektů
     folder_root: str = ""
+    # Tvrdá systémová záložka „Tento počítač“ (viz SYSTEM_TAB_NAME) – prochází libovolné úložiště
+    # (i nově připojené USB); právě jedna vždy existuje, nejde přejmenovat ani odebrat.
+    system: bool = False
     # Záloha přepisovaných souborů na serveru (.spm/backup/<cesta>.backupXY)
     backup_enabled: bool = True
     backup_count: int = 3
@@ -99,6 +102,9 @@ class Settings:
     # Síťové skripty (<síťová složka>/.spm/scripts) nabízené všem ručně – jen ze spm_config.json
     # (manual_scripts): [{"name", "label", "mask"}]
     manual_scripts: list[dict] = field(default_factory=list)
+    # Síťové skripty spouštěné všem při odevzdání / po převzetí – jen ze spm_config.json
+    submit_scripts: list[str] = field(default_factory=list)
+    take_scripts: list[str] = field(default_factory=list)
     # Archivace dokončených projektů (společná konfigurace spm_config.json; archiv je vždy
     # v <síťová složka>/.spm/archiv): kolik záloh každého souboru se do archivu ponechá a kdo
     # smí archivovat, vracet z archivu a uklízet zálohy (loginy; prázdné = nikdo)
@@ -175,16 +181,17 @@ class Settings:
 
     @property
     def is_folder(self) -> bool:
-        """Záložka „Složka“ (obyčejná složka, ne projekty)."""
-        return bool(self.folder_root)
+        """Záložka „Složka“ (obyčejná složka, ne projekty) – i systémová „Tento počítač“."""
+        return bool(self.folder_root) or self.system
 
 
+SYSTEM_TAB_NAME = "Tento počítač"
 INTERNAL_FIELDS = ("workspace_id", "_app")
 # Nastavení, která má každá záložka vlastní; ostatní (kromě ui) jsou osobní – pro všechny záložky
-WORKSPACE_FIELDS = ("server_root", "local_root", "folder_root", "backup_enabled", "backup_count",
+WORKSPACE_FIELDS = ("server_root", "local_root", "folder_root", "system", "backup_enabled", "backup_count",
                     "check_forbidden_chars", "ignore_patterns", "known_default_ignore",
                     "server_id", "server_name", "tab_color", "scripts", "script_triggers",
-                    "manual_scripts", "archive_keep_backups", "archivers", "messages_archive_days", "usage_report")
+                    "manual_scripts", "submit_scripts", "take_scripts", "archive_keep_backups", "archivers", "messages_archive_days", "usage_report")
 PERSONAL_FIELDS = tuple(f.name for f in fields(Settings)
                         if f.name not in WORKSPACE_FIELDS + INTERNAL_FIELDS + ("ui",))
 DEFAULT_WORKSPACE_NAME = "Projekty"
@@ -243,6 +250,8 @@ class AppSettings:
         ws["scripts"] = list(ws["scripts"])
         ws["script_triggers"] = {k: dict(v) for k, v in ws["script_triggers"].items()}
         ws["manual_scripts"] = [dict(m) for m in ws["manual_scripts"]]
+        ws["submit_scripts"] = list(ws["submit_scripts"])
+        ws["take_scripts"] = list(ws["take_scripts"])
         ws["archivers"] = list(ws["archivers"])
         return ws
 
@@ -284,6 +293,8 @@ class AppSettings:
     def remove_workspace(self, ws_id: str) -> None:
         if len(self.workspaces) <= 1:
             raise ValueError("Poslední záložku nelze odebrat.")
+        if self.workspace(ws_id).get("system"):
+            raise ValueError("Systémovou záložku „Tento počítač“ nelze odebrat.")
         self.workspaces = [w for w in self.workspaces if w["id"] != ws_id]
         self._views.pop(ws_id, None)
         for key in [k for k in self.base.ui if k.endswith(f".{ws_id}")]:
@@ -292,7 +303,20 @@ class AppSettings:
             self.active = self.workspaces[0]["id"]
 
     def rename_workspace(self, ws_id: str, name: str) -> None:
+        if self.workspace(ws_id).get("system"):
+            raise ValueError("Systémovou záložku „Tento počítač“ nelze přejmenovat.")
         self.workspace(ws_id)["name"] = name
+
+    def ensure_system_tab(self) -> bool:
+        """Tvrdá systémová záložka „Tento počítač“ (libovolné úložiště, i nově připojené USB) –
+        právě jedna vždy existuje; založí ji, pokud chybí (nové nastavení, nebo starší uložené
+        bez ní). Vrací, zda ji právě založila (aby volající věděl, že má nastavení uložit)."""
+        if any(w.get("system") for w in self.workspaces):
+            return False
+        ws = self.new_workspace(SYSTEM_TAB_NAME)
+        ws["system"] = True
+        self.workspaces.append(ws)
+        return True
 
     def folder_conflict(self, ws_id: str, server_root: str, local_root: str) -> str | None:
         """Kolize složek s jinou záložkou (stejný server, stejná nebo vnořená místní složka;
@@ -369,6 +393,7 @@ class AppSettings:
                 or not data["workspaces"]:
             # starší formát (jedna síťová složka) – včetně převzetí z %APPDATA%
             app = cls.from_settings(Settings.load())
+            app.ensure_system_tab()
             if path.exists() or legacy_settings_path().exists():
                 try:
                     app.save()
@@ -384,7 +409,13 @@ class AppSettings:
                 workspaces.append({**defaults, **{k: v for k, v in w.items() if k in defaults}})
         if not workspaces:
             workspaces = [cls.new_workspace(DEFAULT_WORKSPACE_NAME)]
-        return cls(base, workspaces, str(data.get("active_workspace") or ""))
+        app = cls(base, workspaces, str(data.get("active_workspace") or ""))
+        if app.ensure_system_tab():  # starší uložené nastavení bez systémové záložky – doplnit a uložit
+            try:
+                app.save()
+            except OSError:
+                pass
+        return app
 
     def save(self) -> None:
         for view in self._views.values():

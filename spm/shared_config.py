@@ -28,8 +28,8 @@ FORMAT = 1
 # Nastavení řízená společnou konfigurací (ostatní zůstávají vždy místní)
 SHARED_FIELDS = ("backup_enabled", "backup_count", "ignore_patterns", "check_forbidden_chars",
                  "archive_keep_backups", "archivers", "messages_archive_days", "usage_report",
-                 "manual_scripts")
-LIST_FIELDS = ("ignore_patterns", "archivers", "manual_scripts")
+                 "manual_scripts", "submit_scripts", "take_scripts")
+LIST_FIELDS = ("ignore_patterns", "archivers", "manual_scripts", "submit_scripts", "take_scripts")
 SERVER_ID, SERVER_NAME = "server_id", "server_name"
 OBSOLETE_KEYS = ("mirror_rules", "archive_root")  # dřívější nastavení – při uložení se ze souboru odstraní
 BACKUP_COUNT_MAX = 99
@@ -116,6 +116,12 @@ def parse(text: str) -> dict:
         values["archivers"] = [u.strip() for u in users if u.strip()]
     if "manual_scripts" in data:
         values["manual_scripts"] = _parse_manual_scripts(data["manual_scripts"])
+    for key in ("submit_scripts", "take_scripts"):  # síťové skripty pro všechny
+        if key in data:
+            names = data[key]
+            if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                raise SharedConfigError(f'{key}: očekává se seznam názvů síťových skriptů, např. ["predani"].')
+            values[key] = [n.strip() for n in names if n.strip()]
     for key in (SERVER_ID, SERVER_NAME):
         if key in data:
             if not isinstance(data[key], str):
@@ -138,8 +144,16 @@ def _parse_manual_scripts(items) -> list[dict]:
         for key in ("label", "mask"):
             if key in item and not isinstance(item[key], str):
                 raise SharedConfigError(f"manual_scripts: {key} u skriptu {item['name']} musí být text.")
-        result.append({"name": item["name"].strip(), "label": (item.get("label") or "").strip(),
-                       "mask": (item.get("mask") or "").strip()})
+        values = item.get("vars") or {}
+        if not isinstance(values, dict) or not all(isinstance(v, (str, int, float)) and not isinstance(v, bool)
+                                                   for v in values.values()):
+            raise SharedConfigError(f'manual_scripts: vars u skriptu {item["name"]} – očekává se objekt, '
+                                    'např. {"stroj": "DMU50"}.')
+        entry = {"name": item["name"].strip(), "label": (item.get("label") or "").strip(),
+                 "mask": (item.get("mask") or "").strip()}
+        if values:
+            entry["vars"] = {str(k): str(v) for k, v in values.items()}
+        result.append(entry)
     return result
 
 

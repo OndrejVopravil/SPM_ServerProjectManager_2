@@ -17,21 +17,23 @@ LOCAL_ACTIONS = (MANUAL, TAKE)
 
 @dataclass(frozen=True)
 class ScriptFile:
-    """Soubor odevzdání. path = cesta v projektu (u smazaného poslední cesta)."""
+    """Soubor odevzdání. path = cesta v projektu (u smazaného poslední cesta). Soubor mimo
+    projekt (FILES … = DISK "složka"): path = cesta ve složce, source = úplná cesta na disku."""
     path: str
     status: str
     file_id: str = ""
     old_path: str | None = None   # u přejmenovaného původní cesta
     sha256: str | None = None
     size: int | None = None
+    source: str | None = None     # soubor z disku mimo projekt (úplná cesta)
 
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v is not None}
 
     @classmethod
     def from_dict(cls, data: dict) -> "ScriptFile":
-        return cls(**{k: data[k] for k in ("path", "status", "file_id", "old_path", "sha256", "size")
-                      if k in data})
+        return cls(**{k: data[k] for k in ("path", "status", "file_id", "old_path", "sha256", "size",
+                                           "source") if k in data})
 
 
 @dataclass
@@ -55,6 +57,10 @@ class ScriptUI:
         raise NotImplementedError
 
     def choose(self, title: str, prompt: str, options: list[str], default: int) -> int | None:
+        raise NotImplementedError
+
+    def show(self, title: str, text: str) -> None:
+        """SHOW: informační okno (jen OK)."""
         raise NotImplementedError
 
     def form(self, title: str, text: str, fields: list[dict]) -> dict | None:

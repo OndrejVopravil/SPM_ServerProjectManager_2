@@ -7,7 +7,8 @@ začátku na ně odkazuje. Test hlídá, že žádný příkaz ani funkce jazyka
 # (kotva, nadpis) – příkazy a funkce v pořadí, v jakém jsou v nápovědě
 COMMANDS = [
     ("set", "SET"), ("files", "FILES"), ("parse", "PARSE"), ("if", "IF / ELSE / END"),
-    ("for", "FOR"), ("log", "LOG"), ("stop", "STOP"), ("exit", "EXIT"), ("copy", "COPY"),
+    ("for", "FOR"), ("log", "LOG"), ("show", "SHOW"), ("stop", "STOP"), ("exit", "EXIT"),
+    ("note", "NOTE"), ("message", "MESSAGE"), ("copy", "COPY"), ("move", "MOVE"),
     ("zip", "ZIP"), ("unzip", "UNZIP"), ("mkdir", "MKDIR"), ("delete", "DELETE"),
     ("rename", "RENAME"), ("replace", "REPLACE NAMES"), ("write", "WRITE / APPEND"),
     ("mirror", "MIRROR"), ("form", "FORM"), ("call", "CALL"), ("before", "BEFORE"),
@@ -79,12 +80,22 @@ kterém pracujete (nebo „Jen místně“).</li>
 <p>Takový skript běží celý najednou (BEFORE i zbytek) a <b>smí v celé délce vytvářet a přepisovat
 soubory v místní kopii</b> (jako BEFORE; zápis do nepřevzatého souboru se zeptá a soubor
 převezme). Navíc smí soubory v místní kopii <b>mazat a přejmenovávat</b> (DELETE – do Koše,
-RENAME, REPLACE NAMES) – jen ty, které držíte, a své nové soubory; volný soubor nejdřív
-převezměte příkazem ACTIVATE. Přesun (kopie + smazání originálu) se při odevzdání pozná jako
-přesun – historie souboru zůstane. Změny se pak při odevzdání chovají, jako byste je udělali ručně. <b>MIRROR nelze</b>
+RENAME, REPLACE NAMES) – jen ty, které držíte, a své nové soubory; volný soubor
+se nabídne převzít (stejně jako při zápisu). Přesun (<a href="#move">MOVE</a>, nebo kopie a smazání
+originálu) se při odevzdání pozná jako přesun – historie souboru zůstane. Změny se pak při odevzdání chovají, jako byste je udělali ručně. <b>MIRROR nelze</b>
 – nic se neodevzdává. Při chybě zůstane, co skript stihl udělat; po opravě ho spusťte znovu
-ručně. Síťové skripty se ručně nabízejí všem, když je uvádí <code>spm_config.json</code>:</p>
-<p><code>"manual_scripts": [{"name": "export", "label": "Export pro výrobu", "mask": "**/PGMs_*"}]</code></p>
+ručně.</p>
+<p><b>Popisek v nabídce</b> s lomítkem vytvoří podnabídku (<code>Výroba/Export</code>).
+<b>Proměnné</b> (např. <code>stroj=DMU50; verze=2</code>) se nastaví před spuštěním z nabídky –
+skript je použije jako <code>{stroj}</code>.</p>
+<p><b>Síťové skripty pro všechny</b> (<code>&lt;síťová složka&gt;\\.spm\\scripts</code>) určuje
+<code>spm_config.json</code> – bez nastavování na jednotlivých PC: <code>submit_scripts</code>
+se spouštějí při odevzdání (po místních), <code>take_scripts</code> po převzetí a
+<code>manual_scripts</code> se nabízejí ručně (stejný skript může být v nabídce víckrát s jinými
+proměnnými; od verze 0.1.31):</p>
+<p><code>"submit_scripts": ["predani"], "take_scripts": ["po_prevzeti"],<br>
+"manual_scripts": [{"name": "export", "label": "Výroba/Export DMU50", "mask": "**/PGMs_*",
+"vars": {"stroj": "DMU50"}}]</code></p>
 <p>Starší verze SPM o těchto volbách nevědí – takové skripty spouštějí jen při odevzdání (pokud
 jsou u záložky zaškrtnuté).</p>
 
@@ -106,7 +117,10 @@ kopie projektu jen v <a href="#before">BEFORE</a>, do jiných záložek jen pře
 </ul>
 
 <a name="mnoziny"></a><h3>Množiny souborů a masky</h3>
-<p><code>commit</code> = všechny soubory tohoto odevzdání. Vlastní množiny vytváří
+<p><code>commit</code> = všechny soubory tohoto odevzdání (ručně: vstupní soubory, po převzetí:
+převzaté). <code>project_files</code> = <b>všechny soubory projektu</b> – soubory z
+<code>commit</code> se svým stavem, ostatní beze změny (odevzdaná verze); při ručním spuštění
+a po převzetí i vaše neodevzdané změny a nové soubory (od verze 0.1.31). Vlastní množiny vytváří
 <a href="#files">FILES</a>, výběr s maskou lze napsat i přímo do příkazu nebo funkce:
 <code>COUNT(commit "*.nc")</code>, <code>ZIP commit "*.h" TO …</code>.</p>
 <table border="1" cellspacing="0" cellpadding="3">
@@ -140,6 +154,8 @@ vlastnost <code>.status</code>):</p>
 <tr><td><code>{COMMENT}</code></td><td>komentář odevzdání</td></tr>
 <tr><td><code>{COMMIT_ID}</code></td><td>číslo odevzdání v historii projektu (v BEFORE prázdné)</td></tr>
 <tr><td><code>{ACTION}</code></td><td>submit (odevzdání), deactivate (deaktivace), publish (publikování), test (zkušební běh), manual (ručně), take (po převzetí)</td></tr>
+<tr><td><code>{FIRST_TAKE}</code></td><td>po převzetí: 1 = první převzetí (projekt se právě aktivoval), 0 = další</td></tr>
+<tr><td><code>{SELECTED}</code></td><td>ručně: označené položky (cesty v projektu oddělené „; “)</td></tr>
 <tr><td><code>{FOLDER}</code>, <code>{FOLDER_NAME}</code></td><td>ručně: složka, na kterou jste klepli (cesta v projektu, prázdná = celý projekt), a její název; vlastní proměnná stejného jména má přednost</td></tr>
 <tr><td><code>{DATE}</code>, <code>{TIME}</code></td><td>datum RRMMDD (261017), čas HHMM (0905)</td></tr>
 <tr><td><code>{YY} {YYYY} {MM} {DD} {HH} {MIN} {SS}</code></td><td>jednotlivé části data a času</td></tr>
@@ -252,12 +268,19 @@ SET a = 1 FORMAT "000"                        # 001
 SET a = a + 1                                 # 002 – formát zůstává</pre>
 
 <a name="files"></a><h3>FILES – množina souborů</h3>
-<p><code>FILES název = zdroj "maska" [STATUS stav, stav…]</code> – zdroj je <code>commit</code>
-nebo jiná množina. Maska i STATUS jsou nepovinné.</p>
+<p><code>FILES název = zdroj "maska" [STATUS stav, stav…]</code> – zdroj je <code>commit</code>,
+<code>project_files</code> nebo jiná množina. Maska i STATUS jsou nepovinné.</p>
+<p><code>FILES název = DISK "složka" ["maska"]</code> – soubory ze <b>složky na disku</b>
+(i z podsložek), např. rozbalené do <code>{WORK}</code> nebo šablony na síti (od verze 0.1.31).
+Cesta souboru (<code>.path</code>) je cesta ve složce, <code>.full</code> úplná cesta. Lze je
+procházet, kopírovat, přesouvat, balit a předat programu; nejsou to soubory projektu (MIRROR
+ani ACTIVATE na ně nejde).</p>
 <pre>FILES nc   = commit "*.nc"
 FILES nove = commit "**/PGMs_*/*.h;**/PGMs_*/*.html" STATUS changed
 FILES jenH = nove "*.h"                       # výběr z jiné množiny
-FILES smaz = commit STATUS deleted</pre>
+FILES smaz = commit STATUS deleted
+FILES vse  = project_files "**/Vykresy/*.pdf"     # i soubory, které se teď neodevzdávají
+FILES sabl = DISK "P:\\Sablony\\CAM" "*.elt"     # ze složky na disku</pre>
 
 <a name="parse"></a><h3>PARSE – rozebrání textu podle vzoru</h3>
 <p><code>PARSE text "vzor"</code> – části vzoru ve složených závorkách se uloží do proměnných;
@@ -290,6 +313,26 @@ Nic nezastaví ani nezobrazí.</p>
 <pre>LOG "Zrcadleno souborů: {COUNT(nc)}"
 LOG "Program {prog.name} ze složky {prog.folder}"</pre>
 
+<a name="show"></a><h3>SHOW – informační okno</h3>
+<p>Zobrazí uživateli okno se zprávou (jen OK) a zapíše ji do záznamu běhu. Skript pokračuje,
+až ho uživatel zavře. Od verze 0.1.31.</p>
+<pre>SHOW "Hotovo – předávací balík je v P:\\Predani\\{PROJECT}"</pre>
+
+<a name="note"></a><h3>NOTE – poznámka k projektu</h3>
+<p><code>NOTE "text" [FOR soubor, …] [TO "login", …]</code> – poznámka SPM k projektu, s
+<code>FOR</code> k souborům nebo složkám (soubor, množina nebo cesta v projektu, složka
+s „/“ na konci), s <code>TO</code> pro adresáta (víc adresátů = poznámka pro každého). Zveřejní
+se hned (i když se pak odevzdání nepovede); při zkušebním běhu se jen vypíše. Projekt musí být
+na serveru (ne „Jen místně“). Od verze 0.1.31.</p>
+<pre>FILES nc = commit "*.nc" STATUS changed
+NOTE "NC programy změněny ({COMMENT})" FOR nc TO "novak"
+NOTE "Výkresy ke kontrole" FOR "Vykresy/"</pre>
+
+<a name="message"></a><h3>MESSAGE – vzkaz</h3>
+<p><code>MESSAGE TO "login", … "text"</code> – vzkaz uživatelům síťové složky (okno Vzkazy)
+s odkazem na projekt. Při zkušebním běhu se jen vypíše. Od verze 0.1.31.</p>
+<pre>MESSAGE TO "novak", "svoboda" "Projekt {PROJECT} je předaný do výroby – {USER}"</pre>
+
 <a name="stop"></a><h3>STOP – ukončení s chybou</h3>
 <p>Ukončí skript s chybou a textem. V BEFORE se pak nic neodevzdá; po nahrání zůstane projekt
 s „nedokončeným skriptem“.</p>
@@ -313,6 +356,18 @@ COPY nc TO "D:\\NC" FLAT NAME "{file.stem}_{DATE}{file.ext}"
 COPY "{WORK}/x.zip" TO "P:\\Predani"          # jeden soubor
 COPY "{WORK}/nc" TO "P:\\NC"                   # obsah složky</pre>
 
+<a name="move"></a><h3>MOVE – přesun</h3>
+<p><code>MOVE co TO "složka" [BASE / KEEP / FLAT] [NAME "vzor názvu"]</code> – jako
+<a href="#copy">COPY</a>, a zdroj se pak smaže (mimo <code>{WORK}</code> do Koše). Zdroj se
+zkontroluje dřív, než se cokoliv zkopíruje. V místní kopii projektu jen v <a href="#before">BEFORE</a>, při
+<a href="#mimo">ručním spuštění a po převzetí</a> (soubory, které držíte, a vaše nové; volný
+soubor se nabídne převzít); při odevzdání se přesun pozná – historie souboru zůstane. Od verze 0.1.31.</p>
+<pre>FILES elt = commit "{FOLDER}/*.elt"
+FOR f IN elt
+    MOVE f TO "{LOCAL_DIR}/{f.dir}/{f.stem}" FLAT     # každý díl do vlastní složky
+END
+MOVE "{WORK}/export" TO "P:\\Predani\\{PROJECT}"      # obsah složky</pre>
+
 <a name="zip"></a><h3>ZIP – zabalení do archivu</h3>
 <p><code>ZIP co TO "archiv.zip" [BASE / KEEP / FLAT]</code> – co: množina, soubor nebo složka.
 Smazané soubory se přeskočí; když není co balit, archiv nevznikne. Dva soubory se stejnou
@@ -329,13 +384,13 @@ ZIP "{WORK}/nc" TO "{WORK}/nc.zip"</pre>
 
 <a name="delete"></a><h3>DELETE – smazání</h3>
 <p>Smaže soubor nebo složku. V <code>{WORK}</code> rovnou, jinde do Koše. Neexistující
-cesta se jen zapíše do záznamu. V místní kopii projektu jen při
+cesta se jen zapíše do záznamu. V místní kopii projektu jen v <a href="#before">BEFORE</a>, při
 <a href="#mimo">ručním spuštění a po převzetí</a> (soubory, které držíte, a vaše nové).</p>
 <pre>DELETE "{WORK}/nc"
 DELETE "P:\\Predani\\{PROJECT}\\stare.zip"</pre>
 
 <a name="rename"></a><h3>RENAME – přejmenování</h3>
-<p><code>RENAME "cesta" TO "nový název"</code> – ve stejné složce; cíl nesmí existovat. V místní kopii projektu jen při <a href="#mimo">ručním spuštění a po převzetí</a> (soubory, které držíte, a vaše nové; nový název nesmí na serveru patřit souboru, který nedržíte).</p>
+<p><code>RENAME "cesta" TO "nový název"</code> – ve stejné složce; cíl nesmí existovat. V místní kopii projektu jen v <a href="#before">BEFORE</a>, při <a href="#mimo">ručním spuštění a po převzetí</a> (soubory, které držíte, a vaše nové; nový název nesmí na serveru patřit souboru, který nedržíte).</p>
 <pre>RENAME "{WORK}/x.zip" TO "{PROJECT}_{DATE}.zip"</pre>
 
 <a name="replace"></a><h3>REPLACE NAMES – nahrazení v názvech</h3>
@@ -398,7 +453,7 @@ kdo je smí měnit, určují práva ke složce na síti.</p>
 
 <a name="before"></a><h3>BEFORE – před odevzdáním</h3>
 <p>Příkazy v bloku <code>BEFORE … END</code> běží <b>před nahráním</b> nad soubory vybranými
-k odevzdání. Jen tady smí skript vytvářet a přepisovat soubory v místní kopii projektu
+k odevzdání. Smí skript vytvářet a přepisovat soubory v místní kopii projektu
 (<code>{LOCAL_DIR}</code>) – vytvořené a změněné soubory se <b>automaticky odevzdají</b> spolu
 s ostatními (jedno odevzdání, jeden komentář).</p>
 <p><b>Soubory, které nemáte aktivované:</b> skript nesmí potichu přepsat existující soubor
@@ -409,7 +464,9 @@ někdo jiný (nebo ho spravuje zrcadlo), je to chyba vždy. Bez ptaní soubor ak
 příkazem <a href="#activate">ACTIVATE</a>. Soubor změněný programem (RUN), který nemáte
 aktivovaný, se neodevzdá – odevzdání skončí chybou.</p>
 <ul>
-<li>Mazat a přejmenovávat soubory projektu ani zrcadlit (MIRROR) v BEFORE nelze.</li>
+<li>Mazat, přesouvat a přejmenovávat (DELETE, MOVE, RENAME, REPLACE NAMES) lze jen soubory,
+které držíte, a vaše nové (volný soubor se nabídne převzít) – odevzdají se jako smazané /
+přesunuté, historie souboru zůstane (od verze 0.1.31). Zrcadlit (MIRROR) v BEFORE nelze.</li>
 <li>Když BEFORE selže (STOP, Storno, chyba), <b>nic se neodevzdá</b>.</li>
 <li>Proměnné z BEFORE platí i ve zbytku skriptu; vytvořené soubory jsou pak v <code>commit</code>.</li>
 <li>BEFORE musí být na nejvyšší úrovni skriptu (ne v IF / FOR); při více skriptech proběhnou

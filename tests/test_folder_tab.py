@@ -391,3 +391,90 @@ def test_search_in_folder_finds_folders(folder):
     from spm.gui.project_panel import COLOR_FOUND
     index = p.model.index(str(data / "podklady" / "Hluboko"))
     assert p.model.data(index, Qt.ItemDataRole.BackgroundRole) == COLOR_FOUND
+
+
+# --- systémová záložka „Tento počítač“ (root = None, libovolné úložiště) -------------------
+
+def test_system_tab_root_is_none_and_title_says_computer(tmp_path):
+    from PySide6.QtCore import QModelIndex
+
+    from spm.gui.folder_panel import FolderPanel
+    import shiboken6
+    p = FolderPanel()
+    p.set_root("", "sys")
+    try:
+        assert p.root is None and p.ws_id == "sys"
+        assert "Tento počítač" in p.title.text()
+        assert p.folder_at(QModelIndex()) is None               # nic pod myší – žádný jednoznačný kořen
+        assert p.current_folder() is None
+        assert p.can_paste() is False                            # schránka prázdná
+    finally:
+        p.close()
+        shiboken6.delete(p)
+
+
+def test_system_tab_operations_work_on_any_real_folder(tmp_path, monkeypatch):
+    """Bez pevného kořene (root=None) lze přesto pracovat s libovolnou skutečnou složkou – jako
+    by to byl jiný disk: nová složka, vložení ze schránky, zip podle společné nadřazené složky."""
+    import zipfile
+
+    from PySide6.QtCore import QMimeData, QUrl
+    from PySide6.QtWidgets import QApplication, QInputDialog
+
+    from spm.gui.folder_panel import FolderPanel
+    import shiboken6
+
+    drive = tmp_path / "D"          # simuluje jiný disk – není to žádný nakonfigurovaný kořen
+    write(drive / "projekty" / "a.txt", "a")
+    write(drive / "projekty" / "b.txt", "b")
+    p = FolderPanel()
+    p.set_root("", "sys")
+    try:
+        target = drive / "projekty"
+        assert p._inside(target) is True and p._inside(tmp_path) is True  # kdekoliv na disku
+
+        monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("nova", True))
+        p.create_folder(target)
+        assert (target / "nova").is_dir()
+
+        # vložení ze schránky do konkrétní (reálné) cílové složky funguje i bez self.root
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(target / "a.txt"))])
+        QApplication.clipboard().setMimeData(mime)
+        assert p.can_paste() is True
+        dest_folder = drive / "umisteni"
+        dest_folder.mkdir()
+        p.paste(dest_folder)
+        assert (dest_folder / "a.txt").is_file()
+
+        # ZIP dvou souborů bez self.root: kořenem je jejich společná nadřazená složka
+        dest = p.zip_paths([target / "a.txt", target / "b.txt"])
+        assert dest is not None and dest.parent == target and dest.suffix == ".zip"
+        with zipfile.ZipFile(dest) as zf:
+            assert sorted(zf.namelist()) == ["a.txt", "b.txt"]
+    finally:
+        p.close()
+        shiboken6.delete(p)
+
+
+def test_system_tab_zip_refuses_items_from_different_drives(tmp_path, monkeypatch):
+    from spm.gui.folder_panel import FolderPanel
+    from PySide6.QtWidgets import QMessageBox
+    import shiboken6
+
+    write(tmp_path / "a" / "x.txt", "x")
+    write(tmp_path / "b" / "y.txt", "y")
+    shown = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+
+    def fake_commonpath(_paths):
+        raise ValueError("no common path")
+    monkeypatch.setattr("os.path.commonpath", fake_commonpath)
+    p = FolderPanel()
+    p.set_root("", "sys")
+    try:
+        dest = p.zip_paths([tmp_path / "a" / "x.txt", tmp_path / "b" / "y.txt"])
+        assert dest is None and shown and "různých discích" in shown[0]
+    finally:
+        p.close()
+        shiboken6.delete(p)

@@ -38,7 +38,7 @@ from ..scanner import Progress, copy_with_hash, set_readonly
 from . import lang
 from .lang import ScriptSyntaxError
 from . import store
-from .model import ADDED, DELETED, MANUAL, RENAMED, RunReport, ScriptFile, ScriptUI, TabInfo
+from .model import ADDED, DELETED, MANUAL, RENAMED, UNCHANGED, RunReport, ScriptFile, ScriptUI, TabInfo
 
 COMMIT_SET = "commit"
 RUN_TIMEOUT = 300      # s – RUN bez WAIT (program, který se zasekne, nesmí zastavit odevzdání navždy)
@@ -47,7 +47,8 @@ LOG_OUTPUT_LINES = 30  # kolik posledních řádků výstupu RUN / odpovědi POS
 SECRET_MASK = "•••"
 # vestavěné proměnné ručního spuštění – vlastní proměnná stejného jména má přednost (starší
 # skripty mohly proměnnou „folder“ používat)
-SOFT_BUILTINS = ("folder", "folder_name")
+SOFT_BUILTINS = ("folder", "folder_name", "first_take", "selected", "project_files")
+PROJECT_SET = "project_files"  # množina všech souborů projektu (vedle commit)
 LOCAL_PHASE = "local"  # ruční spuštění / po převzetí: celý skript jako BEFORE (zápis do místní kopie)
 FORMAT_KEY = "#format:"  # mezi proměnnými: formát proměnné (# v názvu proměnné být nemůže)
 
@@ -136,6 +137,8 @@ class ScriptEnv:
     ui: ScriptUI | None = None    # dialogy (ASK, INPUT, CHOOSE, FORM)
     secrets: dict[str, str] | None = None  # tajné hodnoty uživatele ({SECRET:název})
     folder: str = ""              # ruční spuštění: složka, na kterou se klepnulo ('' = projekt)
+    selected: list[str] | None = None  # ruční spuštění: označené položky (složky s '/' na konci)
+    first_take: bool = False      # po převzetí: první převzetí (projekt se právě aktivoval)
 
 
 # --- masky souborů -----------------------------------------------------------------
@@ -282,7 +285,10 @@ class Interpreter:
             "server_root": str(pm.server_root), "work": str(work),
             "tab": tab.name if tab else "", "server_name": pm.settings.server_name,
             "folder": env.folder.strip("/"), "folder_name": env.folder.strip("/").rpartition("/")[2],
+            "first_take": 1 if env.first_take else 0,
+            "selected": "; ".join(s.strip("/") for s in env.selected or []),
         }
+        self._project_files: tuple | None = None  # (klíč, soubory) – množina project_files
         self._project_id: str | None = None
         self._templates: dict[str, list] = {}
         self.depth = 0  # zanoření CALL
@@ -343,11 +349,36 @@ class Interpreter:
             return self.vars[key]
         if key == COMMIT_SET:
             return list(self.env.files)
+        if key == PROJECT_SET:
+            return self.project_files()
         if key == "project_id":
             return self.project_id()
         if key in self.builtins:
             return self.builtins[key]
         raise self.error(f"Neznámá proměnná „{name}“.")
+
+    def project_files(self) -> list[ScriptFile]:
+        """Všechny soubory projektu: soubory commit se svým stavem, ostatní beze změny (odevzdaná
+        verze). Při ručním spuštění / po převzetí i moje změny a nové soubory (jako commit při
+        ručním spuštění na celém projektu). Stav na začátku běhu (fáze)."""
+        key = (self.phase, id(self.env.files))
+        if self._project_files is not None and self._project_files[0] == key:
+            return list(self._project_files[1])
+        pm, name = self.env.pm, self.env.project
+        try:
+            if self.phase == LOCAL_PHASE:
+                base = pm.manual_script_files(name, [""])
+            else:
+                base = pm.project_script_files(name)
+        except Exception as e:  # noqa: BLE001 – např. síť nedostupná
+            raise self.error(f"Soubory projektu nelze načíst: {e}") from None
+        own = list(self.env.files)
+        paths = {f.path.lower() for f in own}
+        ids = {f.file_id for f in own if f.file_id}
+        files = own + [f for f in base if f.path.lower() not in paths and not (f.file_id and f.file_id in ids)]
+        files.sort(key=lambda f: f.path.lower())
+        self._project_files = (key, files)
+        return list(files)
 
     def project_id(self) -> str:
         if self._project_id is None:
@@ -592,6 +623,8 @@ class Interpreter:
         """Cesta souboru v projektu: soubor, úplná cesta v místní kopii / na serveru, nebo
         cesta relativní k projektu."""
         if isinstance(value, ScriptFile):
+            if value.source:
+                raise self.error(f"ACTIVATE: {value.path} není soubor projektu (je ze složky na disku).")
             return value.path
         if not isinstance(value, str) or not value.strip():
             raise self.error("ACTIVATE: očekává se soubor projektu (např. \"{LOCAL_DIR}/test.txt\").")
@@ -839,8 +872,8 @@ class Interpreter:
     def out_path(self, value, modify: bool = False) -> Path:
         """Cesta, kam smí skript zapisovat – mimo složky záložek SPM. V bloku BEFORE (a při ručním
         spuštění / po převzetí) navíc do místní kopie projektu: vytvářet a přepisovat soubory;
-        mazat a přejmenovávat (modify) jen při ručním spuštění / po převzetí – a to jen soubory,
-        které držím, nebo své nové (kontroluje guard_local_change)."""
+        mazat a přejmenovávat (modify) jen soubory, které držím, nebo své nové (kontroluje
+        guard_local_change); v BEFORE se změny pak odevzdají (smazání / přesun)."""
         if not isinstance(value, str):
             raise self.error("Očekává se cesta (text v uvozovkách).")
         path = self.in_path(value)
@@ -848,9 +881,6 @@ class Interpreter:
         if self.writes_local and _inside(path, local):
             if _inside(path, local / SPM_DIR):
                 raise self.error("Do servisní složky .spm projektu nelze zapisovat.")
-            if modify and self.phase == "before":
-                raise self.error("V bloku BEFORE lze v místní kopii projektu soubory jen vytvářet a "
-                                 "přepisovat – ne mazat ani přejmenovávat.")
             if modify and _norm(path) == _norm(local):
                 raise self.error("Celou místní kopii projektu skript smazat ani přejmenovat nesmí.")
             return path
@@ -878,16 +908,30 @@ class Interpreter:
         return [p for p in path.rglob("*") if p.is_file()] if path.is_dir() else []
 
     def guard_local_change(self, path: Path, what: str) -> None:
-        """Ruční spuštění / po převzetí: smazat nebo přejmenovat soubor místní kopie smí skript
-        jen u souborů, které držím, a u svých nových (ostatní by se při Aktualizovat vrátily).
-        Platí i pro všechny soubory ve složce."""
-        if self.phase != LOCAL_PHASE or self._local_rel(path) is None:
+        """BEFORE, ruční spuštění, po převzetí: smazat nebo přejmenovat soubor místní kopie smí
+        skript jen u souborů, které držím, a u svých nových (ostatní by se při Aktualizovat
+        vrátily). Platí i pro všechny soubory ve složce."""
+        if not self.writes_local or self._local_rel(path) is None:
             return
         for f in self._files_under(path):
             rel = self._local_rel(f)
+            if rel.lower() in self._writable_rel:
+                continue
             state, _sf, who = self._file_state(rel)
             if state in ("mine", "missing"):
                 continue
+            if state == "free":  # jako zápis: zeptat se a soubor převzít
+                question = (f"Skript chce {'smazat' if what == 'DELETE' else 'přesunout / přejmenovat'} "
+                            f"soubor {rel}, který nemáte převzatý.\n\nPřevzít ho (zamknout)? Při "
+                            "odevzdání se pak změna projeví i na serveru.")
+                if self.dry:
+                    self.log(f"   {rel} není převzatý – skript se zeptá na převzetí")
+                    continue
+                if self.env.ui is not None and self.env.ui.ask(self.dialog_title(), question):
+                    self._take(rel)
+                    self._writable_rel.add(rel.lower())
+                    self.log(f"   {rel} převzat na žádost")
+                    continue
             reason = (f"drží ho {who}" if state == "other" else
                       f"spravuje ho zrcadlo z {who}" if state == "mirror" else "nemáte ho převzatý")
             raise self.error(f"{what}: soubor {rel} {reason} – skript smí mazat a přejmenovávat jen "
@@ -896,7 +940,7 @@ class Interpreter:
 
     def guard_local_target(self, old: Path, new: Path, what: str) -> None:
         """Přejmenování v místní kopii: nový název nesmí na serveru patřit souboru, který nedržím."""
-        if self.phase != LOCAL_PHASE or self._local_rel(old) is None:
+        if not self.writes_local or self._local_rel(old) is None:
             return
         for f in self._files_under(old):
             target = new / f.relative_to(old) if f != old else new
@@ -930,6 +974,8 @@ class Interpreter:
         """Odkud soubor číst: místní kopie (odevzdaná verze, rychlejší), jinak server."""
         if f.status == DELETED:
             return None
+        if f.source:  # soubor ze složky na disku
+            return Path(f.source)
         pm, name = self.env.pm, self.env.project
         local = pm.local_dir(name).joinpath(*f.path.split("/"))
         if local.is_file():
@@ -982,8 +1028,26 @@ class Interpreter:
             value = self.format(value, mask)
         self.vars[key] = value
 
+    def disk_files(self, node: lang.DiskExpr) -> list[ScriptFile]:
+        """FILES x = DISK "složka" ["maska"]: soubory ve složce na disku i v podsložkách (cesta =
+        ve složce). Jen ke čtení a kopírování – nejsou to soubory projektu."""
+        folder = self.in_path(self.eval(node.folder))
+        if not folder.is_dir():
+            if self.dry and self.exists(folder):  # vznikla by až během skriptu
+                self.log(f"FILES: složka {folder} vznikne až při ostrém běhu – zkouška ji nevidí")
+                return []
+            raise self.error(f"FILES DISK: složka „{folder}“ neexistuje.")
+        files = []
+        for p in sorted(folder.rglob("*"), key=lambda x: str(x).lower()):
+            if p.is_file():
+                st = p.stat()
+                files.append(ScriptFile(p.relative_to(folder).as_posix(), UNCHANGED, size=st.st_size,
+                                        source=str(p)))
+        mask = self.interp(node.mask.raw) if node.mask is not None else None
+        return select(files, mask, None)
+
     def cmd_FilesCmd(self, cmd: lang.FilesCmd) -> None:
-        files = self.eval_set(cmd.expr)
+        files = self.disk_files(cmd.expr) if isinstance(cmd.expr, lang.DiskExpr) else self.eval_set(cmd.expr)
         self.assign(cmd.name, files)
         self.log(f"FILES {cmd.name}: {_count(len(files), 'soubor', 'soubory', 'souborů')}")
 
@@ -1016,17 +1080,30 @@ class Interpreter:
             self.block(cmd.body)
 
     def cmd_CopyCmd(self, cmd: lang.CopyCmd) -> None:
+        """COPY; MOVE = totéž a pak smazání zdrojů (v místní kopii jen při ručním spuštění / po
+        převzetí a jen vlastní soubory; zdroje se zkontrolují dřív, než se cokoliv zkopíruje)."""
+        what = cmd.keyword
+        move = what == "MOVE"
         dest = self.out_path(self.eval(cmd.dest))
         value = self.eval(cmd.src)
-        if isinstance(value, str) and self.in_path(value).is_dir() and cmd.rename is not None:
-            raise self.error("COPY složky nelze s NAME – NAME přejmenovává jednotlivé soubory.")
-        items = self.sources(value, cmd.mapping, "COPY")
-        self.log(f"COPY: {_count(len(items), 'soubor', 'soubory', 'souborů')} → {dest}")
+        src_dir = self.in_path(value) if isinstance(value, str) and self.in_path(value).is_dir() else None
+        if src_dir is not None and cmd.rename is not None:
+            raise self.error(f"{what} složky nelze s NAME – NAME přejmenovává jednotlivé soubory.")
+        items = self.sources(value, cmd.mapping, what)
+        removals = []
+        if move:  # co se smaže: celá zdrojová složka, jinak jednotlivé soubory
+            for path in ([src_dir] if src_dir is not None else [src for src, _, _ in items]):
+                path = self.out_path(str(path), modify=True)
+                if _norm(path) == _norm(dest) or _inside(dest, path):
+                    raise self.error(f"MOVE: cíl „{dest}“ leží ve zdroji „{path}“.")
+                self.guard_local_change(path, "MOVE")
+                removals.append(path)
+        self.log(f"{what}: {_count(len(items), 'soubor', 'soubory', 'souborů')} → {dest}")
         for src, rel, f in items:
             if cmd.rename is not None:
                 new_name = self.interp(cmd.rename.raw, {"file": f if f is not None else str(src)})
                 if not new_name or "/" in new_name or "\\" in new_name:
-                    raise self.error(f"COPY NAME: neplatný název „{new_name}“.")
+                    raise self.error(f"{what} NAME: neplatný název „{new_name}“.")
                 rel = posixpath.join(posixpath.dirname(rel), new_name)
             target = dest.joinpath(*rel.split("/"))
             self.guard(target)
@@ -1035,6 +1112,16 @@ class Interpreter:
                 self.created(target)
                 continue
             copy_with_hash(src, target, writable=True)  # kopie nikdy jen pro čtení
+        for path in removals:
+            if self.dry:
+                continue
+            if _inside(path, self.work):
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+            elif self.exists(path):
+                recycle.to_recycle_bin([path])
 
     def cmd_ZipCmd(self, cmd: lang.ZipCmd) -> None:
         dest = self.out_path(self.eval(cmd.dest))
@@ -1209,6 +1296,9 @@ class Interpreter:
                 self.env.project.lower():
             raise self.error("MIRROR: projekt nelze zrcadlit sám do sebe.")
         files = self.files_of(self.eval(cmd.src), "MIRROR")
+        if any(f.source for f in files):
+            raise self.error("MIRROR zrcadlí jen soubory projektu – ne soubory ze složky na disku "
+                             "(FILES … = DISK).")
         items = []
         for f, rel in self.mapped(files, cmd.mapping):
             target_rel = posixpath.join(sub, rel) if sub else rel
@@ -1346,7 +1436,73 @@ class Interpreter:
         text = self.text(self.eval(cmd.expr))
         if cmd.keyword == "STOP":
             raise self.error(f"STOP: {text}")
+        if cmd.keyword == "SHOW":  # informační okno; bez okna (ui None) jen do záznamu
+            self.log(f"SHOW: {text}")
+            if self.env.ui is not None:
+                try:
+                    self.env.ui.show(self.dialog_title(), text)
+                except (NotImplementedError, AttributeError):  # rozhraní bez okna
+                    pass
+            return
         self.report.log.append(self.mask(text))
+
+    def _logins(self, nodes: list) -> list[str]:
+        logins = []
+        for node in nodes:
+            for part in self.text(self.eval(node)).replace(";", ",").split(","):
+                if part.strip():
+                    logins.append(part.strip().lower())
+        return logins
+
+    def cmd_NoteCmd(self, cmd: lang.NoteCmd) -> None:
+        """NOTE: poznámka k projektu (FOR = k souborům / složkám) – zveřejní se hned, pro všechny
+        nebo pro adresáta (TO, víc adresátů = víc poznámek)."""
+        from ..notes import Draft
+        text = self.text(self.eval(cmd.text)).strip()
+        if not text:
+            raise self.error("NOTE: text poznámky je prázdný.")
+        targets: list[str] = []
+        for node in cmd.targets:
+            value = self.eval(node)
+            if isinstance(value, (list, ScriptFile)):
+                files = self.files_of(value, "NOTE")
+                if any(f.source for f in files):
+                    raise self.error("NOTE: poznámku lze dát jen k souborům projektu.")
+                targets += [f.path for f in files]
+            else:
+                rel = self.text(value).strip().replace("\\", "/").lstrip("/")
+                if rel:
+                    targets.append(rel)
+        recipients = self._logins(cmd.recipients) or [""]
+        where = (" k " + ", ".join(targets[:5]) + (" …" if len(targets) > 5 else "")) if targets else ""
+        for login in recipients:
+            self.log(f"NOTE{where}" + (f" pro {login}" if login else "") + f": {text.splitlines()[0]}")
+        if self.dry:
+            return
+        if not db_path(self.env.pm.server_dir(self.env.project)).exists():
+            raise self.error("NOTE: projekt ještě není na serveru („Jen místně“) – poznámku nelze uložit.")
+        drafts = [Draft(text=text, recipient=login, targets=list(targets)) for login in recipients]
+        self.env.pm.add_notes(self.env.project, drafts)
+
+    def cmd_SendCmd(self, cmd: lang.SendCmd) -> None:
+        """MESSAGE: vzkaz uživatelům síťové složky (s odkazem na projekt)."""
+        from .. import messages as msgs
+        logins = self._logins(cmd.recipients)
+        text = self.text(self.eval(cmd.text)).strip()
+        if not logins:
+            raise self.error("MESSAGE: chybí adresát (login).")
+        if not text:
+            raise self.error("MESSAGE: text vzkazu je prázdný.")
+        self.log(f"MESSAGE pro {', '.join(logins)}: {text.splitlines()[0]}")
+        if self.dry:
+            return
+        pm = self.env.pm
+        project = {"name": self.env.project, "project_id": self.project_id()}
+        try:
+            msgs.send(pm.server_root, pm.user, pm.pc, pm.display_name, [(login, "") for login in logins],
+                      text, projects=[project])
+        except msgs.MessageError as e:
+            raise self.error(f"MESSAGE: {e}") from None
 
     def cmd_ExitCmd(self, cmd: lang.ExitCmd) -> None:
         raise _Exit()

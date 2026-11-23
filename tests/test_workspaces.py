@@ -34,7 +34,8 @@ def test_old_settings_file_becomes_one_workspace(tmp_path):
     settings_path().write_text(json.dumps({"server_root": str(tmp_path / "PROJEKTY"), "local_root": "C:\\L",
                                            "backup_count": 7, "ui": {"x": "1"}}), encoding="utf-8")
     app = AppSettings.load()
-    assert [w["name"] for w in app.workspaces] == ["PROJEKTY"]
+    assert [w["name"] for w in app.workspaces if not w.get("system")] == ["PROJEKTY"]
+    assert [w["name"] for w in app.workspaces if w.get("system")] == ["Tento počítač"]  # doplněno
     s = app.view(app.active)
     assert (s.server_root, s.backup_count, s.ui) == (str(tmp_path / "PROJEKTY"), 7, {"x": "1"})
     data = json.loads(settings_path().read_text(encoding="utf-8"))      # uloženo už v novém formátu
@@ -43,8 +44,10 @@ def test_old_settings_file_becomes_one_workspace(tmp_path):
 
 def test_no_settings_file_gives_one_empty_workspace():
     app = AppSettings.load()
-    assert len(app.workspaces) == 1 and not app.view(app.active).is_complete()
-    assert not settings_path().exists()
+    real = [w for w in app.workspaces if not w.get("system")]
+    assert len(real) == 1 and not app.view(real[0]["id"]).is_complete()
+    assert sum(1 for w in app.workspaces if w.get("system")) == 1          # systémová záložka vždy je
+    assert not settings_path().exists()                                  # jen v paměti, nic se neukládá
 
 
 def test_roundtrip_and_separate_values(tmp_path):
@@ -204,7 +207,8 @@ def test_tabs_reordered_by_drag(window):
     assert [ws["id"] for ws in w.app_settings.workspaces] == [second, first]
     assert [w.tabs.tabText(i) for i in range(2)] == ["Výroba", "Nástrojárna"]
     assert w.tabs.tab_color_key(1) == "blue" and w.tabs.tab_color_key(0) == ""   # barva jde se záložkou
-    assert [ws["id"] for ws in AppSettings.load().workspaces] == [second, first]  # uloženo
+    loaded = [ws["id"] for ws in AppSettings.load().workspaces if not ws.get("system")]
+    assert loaded == [second, first]  # uloženo (systémová záložka „Tento počítač“ se doplnila také)
 
 
 def test_tab_color_light_and_dark(window):

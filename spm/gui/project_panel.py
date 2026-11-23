@@ -616,6 +616,13 @@ class ProjectPanel(QWidget):
                                      for e in inside))
                 or (single_folder and (bool(inside) or only_empty) and (local_only or all(
                     e.mine or e.local_new for e in inside))))),
+            # kopírovat cestu v místním úložišti: jen soubor / složka, kterou mám celou
+            # aktivovanou (převzatou) nebo vlastní novou – stejné podmínky jako u přejmenování
+            "copy_path": ((local_only or mine_project) and (
+                (single_file and any((e.mine or e.local_new) and e.in_local and not e.local_deleted
+                                     for e in inside))
+                or (single_folder and (bool(inside) or only_empty) and (local_only or all(
+                    e.mine or e.local_new for e in inside))))),
             # nová složka: v aktivovaném projektu, ve složce „Jen místně“, nebo v neaktivovaném
             # (nejdřív se aktivuje bez zámků a bez stahování)
             "new_folder": local_only or mine_project or self._can_quick_activate(),
@@ -703,6 +710,17 @@ class ProjectPanel(QWidget):
         text = "\n".join(s.rstrip("/").rpartition("/")[2] for s in scopes)
         QApplication.clipboard().setText(text)
         return text
+
+    def copy_path(self, scope: str) -> str:
+        """Kopírovat cestu: úplná cesta souboru / složky v místním úložišti do schránky – jen
+        u souboru nebo složky, kterou mám aktivovanou (převzatou) nebo je moje nová (viz
+        context_actions["copy_path"])."""
+        if self.project is None:
+            return ""
+        local = self.pm.local_dir(self.project.name)
+        path = str(to_abs(local, scope))
+        QApplication.clipboard().setText(path)
+        return path
 
     def _can_quick_activate(self) -> bool:
         """Projekt na serveru, který nemám aktivovaný a který jde aktivovat."""
@@ -1323,6 +1341,10 @@ class ProjectPanel(QWidget):
         act_copy = menu.addAction("Kopírovat" + many + "\tCtrl+C")
         act_copy_name = menu.addAction("Kopírovat název" + ("y" if len(scopes) > 1 else ""))
         act_copy_name.setToolTip("Do schránky jako text – jen název souboru nebo složky, bez cesty")
+        act_copy_path = menu.addAction("Kopírovat cestu")
+        act_copy_path.setToolTip("Cesta k souboru nebo složce v místním úložišti do schránky – jen "
+                                 "u aktivovaného (převzatého) nebo vlastního nového souboru / složky")
+        act_copy_path.setEnabled(enabled["copy_path"])
         act_cut = menu.addAction("Vyjmout" + many + "\tCtrl+X")
         act_cut.setEnabled(self.can_cut(scopes))
         act_paste = menu.addAction("Vložit\tCtrl+V")
@@ -1370,6 +1392,8 @@ class ProjectPanel(QWidget):
             self.copy_selected(scopes)
         elif chosen is act_copy_name:
             self.copy_names(scopes)
+        elif chosen is act_copy_path:
+            self.copy_path(scopes[0])
         elif chosen is act_cut:
             self.copy_selected(scopes, cut=True)
         elif chosen is act_paste:

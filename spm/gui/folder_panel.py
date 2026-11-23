@@ -306,7 +306,9 @@ class FolderPanel(QWidget):
         btn_new = QPushButton("Nová složka")
         btn_new.clicked.connect(lambda: self.create_folder(self.current_folder()))
         btn_explorer = QPushButton("Otevřít v Průzkumníku")
-        btn_explorer.clicked.connect(lambda: self.root and os.startfile(self.root))  # noqa: S606
+        # v „Tento počítač“ (root=None) otevře souhrn disků (virtuální složka Průzkumníka)
+        btn_explorer.clicked.connect(
+            lambda: os.startfile(self.root if self.root is not None else "shell:MyComputerFolder"))  # noqa: S606
         # hledání v názvech souborů a složek (i v podsložkách) – jako ve stromu projektu: „obsahuje“,
         # * = cokoliv; nalezené se podbarví žlutě, po pauze se rozbalí jejich složky
         self.found: set[str] = set()       # klíče (_key) nalezených souborů a složek
@@ -382,13 +384,22 @@ class FolderPanel(QWidget):
     # --- složka ------------------------------------------------------------------
 
     def set_root(self, path: str, ws_id: str) -> None:
-        self.root = Path(path)
+        """path = '' pro systémovou záložku „Tento počítač“ – bez pevného kořene se strom
+        zobrazí od disků (všechny lze procházet, hledání je ale jen uvnitř jedné složky, takže
+        tady zůstává vypnuté)."""
         self.ws_id = ws_id
-        index = self.model.setRootPath(str(self.root))
-        self.tree.setRootIndex(index)
-        exists = self.root.is_dir()
-        self.title.setText(f"<b>Složka</b> {self.root}" + ("" if exists else
-                           "  <span style='color:#c0392b'>(složka neexistuje)</span>"))
+        if not path:
+            self.root = None
+            index = self.model.setRootPath("")
+            self.tree.setRootIndex(index)
+            self.title.setText("<b>Tento počítač</b> – všechny disky a připojená úložiště")
+        else:
+            self.root = Path(path)
+            index = self.model.setRootPath(str(self.root))
+            self.tree.setRootIndex(index)
+            exists = self.root.is_dir()
+            self.title.setText(f"<b>Složka</b> {self.root}" + ("" if exists else
+                               "  <span style='color:#c0392b'>(složka neexistuje)</span>"))
         if self.search.text().strip():
             self.run_search()  # jiná složka – hledat znovu
 
@@ -469,9 +480,10 @@ class FolderPanel(QWidget):
         rows = self.tree.selectionModel().selectedRows(0) if self.tree.selectionModel() else []
         return [self.path_of(i) for i in rows]
 
-    def folder_at(self, index: QModelIndex) -> Path:
-        """Cílová složka: složka pod myší, u souboru jeho složka, jinak kořen."""
-        if not index.isValid() or self.root is None:
+    def folder_at(self, index: QModelIndex) -> Path | None:
+        """Cílová složka: složka pod myší, u souboru jeho složka, jinak kořen (None v „Tento
+        počítač“, když nic není pod myší – tam žádný jednoznačný kořen není)."""
+        if not index.isValid():
             return self.root
         path = self.path_of(index)
         return path if path.is_dir() else path.parent
@@ -483,7 +495,9 @@ class FolderPanel(QWidget):
         return self.folder_at(index)
 
     def _inside(self, path: Path) -> bool:
-        return self.root is not None and _same_or_inside(path, self.root)
+        """Smí se s cestou v tomto panelu pracovat? V běžné záložce Složka jen uvnitř jejího
+        kořene; v „Tento počítač“ (root=None) kdekoliv na disku."""
+        return self.root is None or _same_or_inside(path, self.root)
 
     # --- chráněné oblasti ------------------------------------------------------------
 
@@ -591,8 +605,10 @@ class FolderPanel(QWidget):
         return True
 
     def can_paste(self) -> bool:
+        """Je ve schránce něco k vložení? Konkrétní cílovou složku (a jestli do ní lze zapisovat)
+        řeší až místo vložení (viz _context_menu) – v „Tento počítač“ není jeden pevný kořen."""
         mime = QApplication.clipboard().mimeData()
-        return bool(self.root and mime is not None and mime.hasUrls())
+        return mime is not None and mime.hasUrls()
 
     def paste(self, target: Path | None) -> None:
         mime = QApplication.clipboard().mimeData()
@@ -685,22 +701,35 @@ class FolderPanel(QWidget):
 
     # --- ZIP -------------------------------------------------------------------------
 
-    def _rel(self, path: Path) -> str:
-        rel = path.relative_to(self.root).as_posix()
+    def _rel(self, path: Path, root: Path) -> str:
+        rel = path.relative_to(root).as_posix()
         return rel + "/" if path.is_dir() else rel
 
     def zip_paths(self, paths: list[Path]) -> Path | None:
-        """Zabalí položky do zipu ve společné nadřazené složce (název viz zip_ops)."""
+        """Zabalí položky do zipu ve společné nadřazené složce (název viz zip_ops). V „Tento
+        počítač“ (root=None, žádný pevný kořen) je tím kořenem společná nadřazená složka
+        vybraných položek – výsledek (zip vznikne v této společné složce) je stejný jako
+        v běžné záložce Složka."""
         paths = [p for p in paths if self._inside(p) and p != self.root]
         if not paths:
             return None
-        scopes = [self._rel(p) for p in paths]
-        base = self.root / zip_ops.zip_base(scopes)
+        if self.root is not None:
+            scope_root = self.root
+        else:
+            try:
+                scope_root = Path(os.path.commonpath([str(p.parent) for p in paths]))
+            except ValueError:  # položky z různých disků nemají společnou cestu
+                QMessageBox.warning(self, "Zabalit do ZIP",
+                                    "Vybrané položky jsou na různých discích – nelze je zabalit "
+                                    "do jednoho ZIP.")
+                return None
+        scopes = [self._rel(p, scope_root) for p in paths]
+        base = scope_root / zip_ops.zip_base(scopes)
         zone = self.write_blocked(base)
         if zone is not None:
             self.refuse(zone, "Zip sem nelze uložit", base)
             return None
-        name = zip_ops.zip_name(scopes, self.root.name) + zip_ops.ZIP_EXT
+        name = zip_ops.zip_name(scopes, self.root.name if self.root is not None else "") + zip_ops.ZIP_EXT
         dest = base / folder_ops.free_name(name, lambda n: (base / n).exists())
         members = []
         for p in paths:
@@ -761,7 +790,7 @@ class FolderPanel(QWidget):
         act_paste = menu.addAction("Vložit\tCtrl+V")
         for act in (act_copy, act_cut):
             act.setEnabled(bool(paths))
-        act_paste.setEnabled(self.can_paste() and self.write_blocked(target) is None)
+        act_paste.setEnabled(target is not None and self.can_paste() and self.write_blocked(target) is None)
         act_cut.setEnabled(bool(paths) and not protected)
         menu.addSeparator()
         act_new = menu.addAction("Nová složka…\tCtrl+Shift+N")
@@ -769,7 +798,7 @@ class FolderPanel(QWidget):
         act_rename.setEnabled(len(paths) == 1 and not protected)
         act_delete = menu.addAction("Smazat (do Koše)" + many + "\tDel")
         act_delete.setEnabled(bool(paths) and not protected)
-        act_new.setEnabled(self.write_blocked(target) is None)
+        act_new.setEnabled(target is not None and self.write_blocked(target) is None)
         menu.addSeparator()
         act_zip = menu.addAction("Zabalit do ZIP" + many)
         act_zip.setEnabled(bool(paths))

@@ -45,7 +45,8 @@ Další chování:
 
 - **Záložky** – každá záložka = jedna síťová složka s projekty a k ní místní úložiště. Záložka
   **Složka** zobrazí obyčejnou složku mimo spolupráci (kopírování, přesuny, ZIP, hledání; složky
-  projektů SPM jsou v ní chráněné).
+  projektů SPM jsou v ní chráněné). Tvrdá systémová záložka **Tento počítač** (nejde přejmenovat
+  ani odebrat) navíc umožní projít libovolné úložiště bez nastavování – třeba právě připojené USB.
 - **Dva panely** vedle sebe (jako Total Commander) – v každém jiná záložka; soubory mezi nimi
   lze kopírovat a přetahovat.
 - **Seznam projektů** – stav (volný / aktivovaný mnou / jinými / Jen místně), kdo na projektu
@@ -55,7 +56,8 @@ Další chování:
 - **Strom souborů** – kdo soubor drží, zrcadlo, poznámky; hledání souborů a složek (`*` = cokoliv,
   bez ohledu na velikost písmen a diakritiku), rozbalit / sbalit, rozbalit aktivní složky.
   Kopírovat / Vyjmout / Vložit a přetahování myší (i do a z Průzkumníka; dočasné kopie se
-  připraví, až si o soubory řekne jiný program).
+  připraví, až si o soubory řekne jiný program). Kopírovat cestu k souboru / složce v místním
+  úložišti (jen u aktivovaného / převzatého nebo vlastního nového souboru či složky).
 - **Historie** projektu i jednotlivých souborů (časová osa odevzdání) a **obnova ze zálohy**
   k libovolnému odevzdání do nové místní složky.
 - **Poznámky** k projektu a souborům (Markdown, adresát, zmínky `@uživatel`, `#projekt`,
@@ -64,10 +66,14 @@ Další chování:
 - **Skripty** – vlastní jednoduchý jazyk spouštěný při odevzdání (`BEFORE` / po nahrání):
   zrcadlení do projektu jiné záložky (`MIRROR`), kopie, ZIP, textové soubory, dotazy na
   uživatele… Skript lze spouštět i **po převzetí** (nad převzatými soubory) a **ručně** pravým
-  tlačítkem na složce, souborech nebo projektu (popisek a maska, kde se nabízí; síťové skripty
-  pro všechny přes `spm_config.json` – `manual_scripts`); tehdy smí zapisovat do místní kopie,
-  MIRROR ne. Editor s nápovědou, hledáním (Ctrl+F, F3) a zkušebním během. Změny jazyka musí
-  zůstat zpětně kompatibilní se staršími skripty.
+  tlačítkem na složce, souborech nebo projektu (popisek se skupinami, maska kde se nabízí,
+  proměnné); tehdy smí zapisovat do místní kopie, MIRROR ne. Vlastní soubory smí skript mazat,
+  přesouvat (`MOVE`) a přejmenovávat i v `BEFORE` – odevzdají se jako přesun se zachovanou
+  historií. Dále množina celého projektu (`project_files`), soubory ze složky na disku
+  (`FILES … = DISK`), okno se zprávou (`SHOW`), poznámka (`NOTE`) a vzkaz (`MESSAGE`).
+  Síťové skripty pro celou firmu v `spm_config.json`: `submit_scripts`, `take_scripts`,
+  `manual_scripts`. Editor s nápovědou, hledáním (Ctrl+F, F3) a zkušebním během. Změny jazyka
+  musí zůstat zpětně kompatibilní se staršími skripty.
 - **Archivace** dokončených projektů do zipu v `<síťová složka>/.spm/archiv` (jen oprávnění
   uživatelé) a obnova z archivu.
 - **Zálohy a koš** – kolik místa zabírají zálohy a koš projektů, úklid; zbytky nedokončených
