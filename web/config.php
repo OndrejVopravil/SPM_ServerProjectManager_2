@@ -11,16 +11,14 @@ if (!defined('SPM_WEB')) {
 }
 
 // --- aktuální verze aplikace (odpověď na hlášení – upozornění na aktualizaci) ---
-const SPM_LATEST_VERSION = '0.1.29';
-const SPM_DOWNLOAD_URL = 'https://spm.vopravil.cz/download/SPM-0.1.29.zip';
-const SPM_RELEASE_NOTES = "Jen dvě hlavní akce: Převzít a Odevzdat (F3 podle stavu projektu); složku „Jen místně“ Odevzdat publikuje na server.\n"
-    . "Po odevzdání všeho práce na projektu skončí sama (projekt se deaktivuje).\n"
-    . "Otevřít soubor, který nemáte převzatý, ho na pozadí převezme.\n"
-    . "Menu projektu: Kopírovat místní cestu; smazání složky „Jen místně“ do Koše.\n"
-    . "Přejmenování zachová koncovku, našeptává názvy na stejné úrovni a jde i zpět na původní název.\n"
-    . "Hledání i v názvech složek a v záložce Složka (Vyhledávám… / Nalezeno: N); Sbalit všechny složky.\n"
-    . "Vzkaz zůstává otevřený, dokud ho autor neoznačí jako dokončený.\n"
-    . "Smazané neodevzdané soubory se ve stromu neukazují; přejmenovaný převzatý soubor zůstává zelený.\n";
+const SPM_LATEST_VERSION = '0.1.32';
+const SPM_DOWNLOAD_URL = 'https://spm.vopravil.cz/download/SPM-0.1.32.zip';
+const SPM_RELEASE_NOTES = "Nová funkce Sdílené šablony: zveřejnění souboru nebo složky (např. šablony, vzorové "
+    . "sestavy) v síťovém prostoru, ostatní si je mohou odebírat a dostávat upozornění na novou revizi "
+    . "– nezávisle na záložkách projektů.\n"
+    . "Kopírovat cestu u souboru teď kopíruje jen cestu ke složce, ve které leží (bez názvu souboru).\n"
+    . "Nový adresní řádek nad stromem záložky Složka a Tento počítač: ukazuje cestu nakliknuté položky, "
+    . "po vložení cesty (např. zkopírované jinde) se strom rozbalí a přesune na ni.\n";
 
 // --- data ---
 // Složka s databází (SQLite). Nejlépe mimo veřejnou složku webu; když to hosting neumožní,

@@ -457,6 +457,82 @@ def test_system_tab_operations_work_on_any_real_folder(tmp_path, monkeypatch):
         shiboken6.delete(p)
 
 
+# --- adresní řádek nad stromem -------------------------------------------------------------
+
+def test_address_bar_follows_selection(folder):
+    """Adresní řádek ukazuje cestu nakliknuté položky; bez výběru kořen složky."""
+    p, data = folder
+    p.show()
+    assert _wait(lambda: p.model.rowCount(p.model.index(str(data))) == 2)
+    assert p.address.text() == str(data)                              # bez výběru: kořen
+    index = p.model.index(str(data / "podklady"))
+    p.tree.setCurrentIndex(index)
+    p.tree.selectionModel().select(index, p.tree.selectionModel().SelectionFlag.ClearAndSelect
+                                   | p.tree.selectionModel().SelectionFlag.Rows)
+    assert p.address.text() == str(data / "podklady")
+    p.tree.selectionModel().clearSelection()
+    assert p.address.text() == str(data)                              # výběr zrušen: zpět na kořen
+
+
+def test_address_bar_navigates_to_pasted_path(folder):
+    """Enter v adresním řádku: rozbalí strom a vybere vepsanou/vloženou cestu (typicky
+    zkopírovanou jinde přes „Kopírovat cestu“)."""
+    p, data = folder
+    write(data / "podklady" / "hluboko" / "x.txt", "x")
+    p.show()
+    assert _wait(lambda: p.model.rowCount(p.model.index(str(data))) == 2)
+    target = data / "podklady" / "hluboko"
+    p.address.setText(str(target))
+    p.address.returnPressed.emit()
+    assert p.tree.isExpanded(p.model.index(str(data / "podklady")))
+    index = p.model.index(str(target))
+    assert p.tree.selectionModel().isSelected(index) and p.tree.currentIndex() == index
+
+
+def test_address_bar_rejects_missing_path(folder, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    p, data = folder
+    p.show()
+    shown = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    p.address.setText(str(data / "neexistuje"))
+    p.address.returnPressed.emit()
+    assert shown and "neexistuje" in shown[0]
+    assert p.address.text() == str(data)                              # vráceno na (nevybraný) kořen
+
+
+def test_address_bar_rejects_path_outside_tab(folder, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    p, data = folder
+    other = tmp_path / "jinde"
+    other.mkdir()
+    p.show()
+    shown = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    p.address.setText(str(other))
+    p.address.returnPressed.emit()
+    assert shown and "mimo tuto záložku" in shown[0]
+
+
+def test_address_bar_navigates_anywhere_in_system_tab(tmp_path):
+    """V „Tento počítač“ (root=None) jde adresním řádkem najet na libovolnou cestu na disku."""
+    from spm.gui.folder_panel import FolderPanel
+    import shiboken6
+    write(tmp_path / "D" / "projekty" / "a.txt", "a")
+    p = FolderPanel()
+    p.set_root("", "sys")
+    try:
+        p.show()
+        target = tmp_path / "D" / "projekty"
+        p.address.setText(str(target))
+        p.address.returnPressed.emit()
+        index = p.model.index(str(target))
+        assert _wait(lambda: p.tree.selectionModel().isSelected(index))
+    finally:
+        p.close()
+        shiboken6.delete(p)
+
+
 def test_system_tab_zip_refuses_items_from_different_drives(tmp_path, monkeypatch):
     from spm.gui.folder_panel import FolderPanel
     from PySide6.QtWidgets import QMessageBox

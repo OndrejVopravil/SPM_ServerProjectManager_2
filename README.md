@@ -80,6 +80,14 @@ Další chování:
   operací v síťové složce.
 - **Úklid** – neaktivní uživatelé (30 dní) jsou v nabídkách zašedlí, záznamy uživatelů se po roce
   mažou samy; staré místní složky `_puvodni_` / `_obnova_` lze přesunout do Koše.
+- **Sdílené šablony** – samostatné okno (nezávislé na záložkách): jednosměrné sdílení souboru
+  nebo složky (nastavení, šablony…) jedním uživatelem ostatním. Sdílený prostor je síťová
+  složka, která se nezobrazuje jako záložka; kdokoliv s přístupem do ní může zveřejnit novou
+  položku. Kdo ji zveřejnil (upload), při každém spuštění i ručně vidí, pokud se zdroj na disku
+  od poslední revize změnil, a může nahrát novou (s popisem). Kdo ji odebírá (download), dostane
+  upozornění na novější revizi (Aktualizovat / Připomenout později); místní cesta je soukromá
+  věc každého počítače, v síťové databázi prostoru (`.spm_sdilet/sdilet.db`) je jen kdo co má
+  jako odběr a jestli má aktuální revizi.
 
 ## Společné nastavení a statistika
 
@@ -130,6 +138,10 @@ Aktualizace = rozbalit nový zip přes stávající složku (nastavení zůstane
         .spm\backup\...            předchozí verze: soubor.backup01, .backup02, … (posledních N)
         .spm\trash\<sezení>\       soubory smazané během daného sezení
         ...soubory projektu...
+
+\\server\sdileni\                  sdílený prostor (nezávislý na záložkách, viz spm/sharing.py)
+    .spm_sdilet\sdilet.db          položky, revize, kdo co odebírá a má aktuální
+    .spm_sdilet\items\<id>\rev_0001.zip, rev_0002.zip, …
 ```
 
 V místním úložišti: místní kopie projektů (`<projekt>\.spm\manifest.json` – z jaké verze pochází),
@@ -158,6 +170,7 @@ složky `<projekt>_puvodni_<datum>` (odsunuté při aktivaci) a `<projekt>_obnov
 | `spm/config.py`, `spm/shared_config.py` | místní `settings.json` a společný `spm_config.json` |
 | `spm/folder_ops.py`, `spm/folder_zones.py`, `spm/zip_ops.py` | záložka Složka, chráněné oblasti, ZIP |
 | `spm/recycle.py` | mazání do Koše Windows |
+| `spm/sharing.py` | sdílené šablony – zveřejnění, odběr, revize (nezávisle na záložkách) |
 | `spm/usage.py` | anonymní statistika a kontrola nové verze |
 | `spm/scripting/` | jazyk skriptů: rozbor (`lang`), provádění (`runtime`), uložení (`store`), nápověda |
 | `spm/gui/` | PySide6 rozhraní |

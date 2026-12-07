@@ -1,0 +1,647 @@
+"""Sdílené šablony – jednosměrné publikování souboru nebo složky (nastavení, šablony…) jedním
+uživatelem ostatním, bez zamykání a bez spolupráce na jednom souboru více lidmi najednou.
+
+Síťová složka (sdílený prostor) se na rozdíl od záložky projektů v rozhraní nezobrazuje jako
+záložka – jen v okně Sdílené šablony. V ní je:
+
+    <sdílený prostor>/.spm_sdilet/sdilet.db       – databáze (SQLite, stejný princip jako u
+                                                     projektu: zámek zápisu, viz lock.WriteLock)
+    <sdílený prostor>/.spm_sdilet/items/<item_id>/rev_0001.zip, rev_0002.zip, …
+
+Položka (ShareItem) = jeden soubor nebo jedna složka. Revize = jeden zip celého obsahu v daném
+okamžiku (ne po jednotlivých souborech jako u projektu – tady nejde o spolupráci na souboru,
+jen o rozeslání hotové verze). Kdo položku zveřejňuje i kdo ji odebírá, je v databázi prostoru
+veden stejně – jako „odběr“ (Subscription) s rolí upload / download; díky tomu je v databázi
+vidět, kdo má šablonu aktuální a kdo ne (subscriptions.synced_revision).
+
+Místní cesta (kam se u mě soubor stahuje, nebo odkud se nahrává) je soukromá věc tohoto
+počítače – v databázi na síti není, žije jen v místním nastavení (Settings.app.template_links).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import sqlite3
+import tempfile
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator
+
+from . import recycle
+from .identity import current_full_name, current_pc, current_user
+from .lock import LockError, WriteLock, now_iso
+from .scanner import ScanError, file_hash, list_files, scan, to_rel
+from .zip_ops import ZipError, extract_zip, make_zip
+
+SHARE_DIR = ".spm_sdilet"
+DB_NAME = "sdilet.db"
+SCHEMA_VERSION = 1
+FILE, FOLDER = "file", "folder"
+UPLOAD, DOWNLOAD = "upload", "download"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS items (
+    item_id          TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    description      TEXT NOT NULL DEFAULT '',
+    kind             TEXT NOT NULL,
+    created_by       TEXT NOT NULL,
+    created_pc       TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    current_revision INTEGER NOT NULL DEFAULT 0,
+    deleted          INTEGER NOT NULL DEFAULT 0,
+    -- místní cesta zakladatele v okamžiku založení – jen informativní návrh výchozí cesty při
+    -- odběru (jinde se místní cesty neukládají, viz docstring modulu); u jiného PC nemusí dávat
+    -- smysl (jiné písmeno disku), proto se dál neaktualizuje
+    source_hint      TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS revisions (
+    item_id    TEXT NOT NULL REFERENCES items(item_id),
+    number     INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    user       TEXT NOT NULL,
+    pc         TEXT NOT NULL,
+    comment    TEXT NOT NULL DEFAULT '',
+    sha256     TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    zip_name   TEXT NOT NULL,
+    PRIMARY KEY (item_id, number)
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    item_id         TEXT NOT NULL REFERENCES items(item_id),
+    user            TEXT NOT NULL,
+    pc              TEXT NOT NULL,
+    display_name    TEXT NOT NULL DEFAULT '',
+    role            TEXT NOT NULL,
+    synced_revision INTEGER NOT NULL DEFAULT 0,
+    synced_at       TEXT,
+    PRIMARY KEY (item_id, user, pc)
+);
+"""
+
+
+class ShareError(Exception):
+    pass
+
+
+class DbVersionError(ShareError):
+    pass
+
+
+def db_path(space_root: Path) -> Path:
+    return space_root / SHARE_DIR / DB_NAME
+
+
+def items_dir(space_root: Path, item_id: str) -> Path:
+    return space_root / SHARE_DIR / "items" / item_id
+
+
+# --- hash celé položky (soubor, nebo celý obsah složky) -------------------------------------
+
+def file_tree_hash(root: Path) -> str:
+    """Jeden hash obsahu celé složky (citlivý na obsah i názvy/cesty souborů uvnitř) – podle
+    něj se pozná, že se položka od poslední revize nějak změnila."""
+    infos = scan(root)
+    h = hashlib.sha256()
+    for path in sorted(infos):
+        info = infos[path]
+        h.update(f"{path}:{info.sha256}:{info.size}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def source_hash(source: Path, kind: str) -> str:
+    if kind == FILE:
+        return file_hash(source)
+    return file_tree_hash(source)
+
+
+# --- datové třídy ----------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ShareItem:
+    item_id: str
+    name: str
+    description: str
+    kind: str                    # FILE / FOLDER
+    created_by: str
+    created_pc: str
+    created_at: str
+    current_revision: int
+    source_hint: str = ""        # cesta zakladatele při založení – jen návrh výchozí cesty odběru
+
+
+@dataclass(frozen=True)
+class Revision:
+    item_id: str
+    number: int
+    created_at: str
+    user: str
+    pc: str
+    comment: str
+    sha256: str
+    size: int
+    zip_name: str
+
+
+@dataclass(frozen=True)
+class Subscription:
+    item_id: str
+    user: str
+    pc: str
+    display_name: str
+    role: str                    # UPLOAD / DOWNLOAD
+    synced_revision: int
+    synced_at: str | None
+
+    def is_mine(self, user: str, pc: str) -> bool:
+        return self.user.lower() == user.lower() and self.pc.lower() == pc.lower()
+
+    @property
+    def label(self) -> str:
+        return f"{self.display_name or self.user} ({self.pc})"
+
+
+def _item(row: sqlite3.Row) -> ShareItem:
+    return ShareItem(row["item_id"], row["name"], row["description"], row["kind"],
+                     row["created_by"], row["created_pc"], row["created_at"], row["current_revision"],
+                     row["source_hint"])
+
+
+def _revision(row: sqlite3.Row) -> Revision:
+    return Revision(row["item_id"], row["number"], row["created_at"], row["user"], row["pc"],
+                    row["comment"], row["sha256"], row["size"], row["zip_name"])
+
+
+def _subscription(row: sqlite3.Row) -> Subscription:
+    return Subscription(row["item_id"], row["user"], row["pc"], row["display_name"], row["role"],
+                        row["synced_revision"], row["synced_at"])
+
+
+# --- databáze prostoru ------------------------------------------------------------------------
+
+class ShareDB:
+    """Databáze jednoho sdíleného prostoru (síťová složka), .spm_sdilet/sdilet.db – otevírá se
+    stejně jako project.db, zapisuje se jen při držení WriteLock (viz _write níže)."""
+
+    def __init__(self, path: Path, create: bool = False):
+        if not create and not path.exists():
+            raise FileNotFoundError(f"Databáze sdíleného prostoru neexistuje: {path}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.conn = sqlite3.connect(str(path), timeout=30)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=DELETE")
+        self._check_version()
+        if create:
+            with self.conn:
+                self.conn.executescript(SCHEMA)
+                self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+                                  (str(SCHEMA_VERSION),))
+
+    def _check_version(self) -> None:
+        try:
+            row = self.conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        except sqlite3.OperationalError:
+            return  # nová (prázdná) databáze
+        if row and row[0] != str(SCHEMA_VERSION):
+            self.conn.close()
+            raise DbVersionError(
+                f"Databáze sdíleného prostoru je z jiné verze aplikace (verze {row[0]}, "
+                f"potřebná {SCHEMA_VERSION}):\n{self.path}")
+
+    @classmethod
+    def for_space(cls, space_root: Path, create: bool = False) -> "ShareDB":
+        return cls(db_path(space_root), create=create)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> "ShareDB":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # --- položky ---
+
+    def items(self, include_deleted: bool = False) -> list[ShareItem]:
+        sql = "SELECT * FROM items"
+        if not include_deleted:
+            sql += " WHERE deleted = 0"
+        sql += " ORDER BY name COLLATE NOCASE"
+        return [_item(r) for r in self.conn.execute(sql)]
+
+    def item(self, item_id: str) -> ShareItem | None:
+        row = self.conn.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
+        return _item(row) if row else None
+
+    def add_item(self, name: str, description: str, kind: str, user: str, pc: str,
+                source_hint: str = "") -> str:
+        item_id = uuid.uuid4().hex[:12]
+        self.conn.execute(
+            "INSERT INTO items(item_id, name, description, kind, created_by, created_pc, created_at, "
+            "current_revision, source_hint) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            (item_id, name, description, kind, user, pc, now_iso(), source_hint))
+        return item_id
+
+    def set_item_text(self, item_id: str, name: str, description: str) -> None:
+        self.conn.execute("UPDATE items SET name = ?, description = ? WHERE item_id = ?",
+                          (name, description, item_id))
+
+    def delete_item(self, item_id: str) -> None:
+        self.conn.execute("UPDATE items SET deleted = 1 WHERE item_id = ?", (item_id,))
+
+    # --- revize ---
+
+    def revisions(self, item_id: str) -> list[Revision]:
+        rows = self.conn.execute("SELECT * FROM revisions WHERE item_id = ? ORDER BY number DESC",
+                                 (item_id,))
+        return [_revision(r) for r in rows]
+
+    def latest_revision(self, item_id: str) -> Revision | None:
+        row = self.conn.execute("SELECT * FROM revisions WHERE item_id = ? ORDER BY number DESC LIMIT 1",
+                                (item_id,)).fetchone()
+        return _revision(row) if row else None
+
+    def next_revision_number(self, item_id: str) -> int:
+        """Číslo, které bude mít DALŠÍ revize – volá se pod zámkem zápisu před zabalením
+        revize do souboru, aby se znal jeho název (rev_%04d.zip) dřív, než se zapíše do DB."""
+        row = self.conn.execute("SELECT COALESCE(MAX(number), 0) FROM revisions WHERE item_id = ?",
+                                (item_id,)).fetchone()
+        return row[0] + 1
+
+    def add_revision(self, item_id: str, number: int, user: str, pc: str, comment: str, sha256: str,
+                     size: int, zip_name: str) -> None:
+        self.conn.execute(
+            "INSERT INTO revisions(item_id, number, created_at, user, pc, comment, sha256, size, zip_name) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (item_id, number, now_iso(), user, pc, comment, sha256, size, zip_name))
+        self.conn.execute("UPDATE items SET current_revision = ? WHERE item_id = ?", (number, item_id))
+
+    # --- odběry (uživatel + počítač; vlastník je odběr s rolí upload) ---
+
+    def subscriptions(self, item_id: str) -> list[Subscription]:
+        rows = self.conn.execute(
+            "SELECT * FROM subscriptions WHERE item_id = ? ORDER BY role, display_name COLLATE NOCASE",
+            (item_id,))
+        return [_subscription(r) for r in rows]
+
+    def subscription(self, item_id: str, user: str, pc: str) -> Subscription | None:
+        row = self.conn.execute(
+            "SELECT * FROM subscriptions WHERE item_id = ? AND user = ? AND pc = ?",
+            (item_id, user, pc)).fetchone()
+        return _subscription(row) if row else None
+
+    def set_subscription(self, item_id: str, user: str, pc: str, display_name: str, role: str,
+                         synced_revision: int) -> None:
+        self.conn.execute(
+            "INSERT INTO subscriptions(item_id, user, pc, display_name, role, synced_revision, synced_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(item_id, user, pc) DO UPDATE SET "
+            "display_name = excluded.display_name, role = excluded.role, "
+            "synced_revision = excluded.synced_revision, synced_at = excluded.synced_at",
+            (item_id, user, pc, display_name, role, synced_revision, now_iso()))
+
+    def remove_subscription(self, item_id: str, user: str, pc: str) -> None:
+        self.conn.execute("DELETE FROM subscriptions WHERE item_id = ? AND user = ? AND pc = ?",
+                          (item_id, user, pc))
+
+
+# --- vstup/výstup položky (zip <-> disk) ------------------------------------------------------
+
+def _zip_members(source: Path, kind: str) -> list[tuple[Path, str]]:
+    if kind == FILE:
+        return [(source, source.name)]
+    return [(source / rel, rel) for rel in (to_rel(source, p) for p in list_files(source))]
+
+
+def pack_revision(source: Path, kind: str, dest_zip: Path) -> tuple[str, int]:
+    """Zabalí aktuální obsah source (soubor nebo složku) do dest_zip. Vrací (sha256, velikost
+    zipu) – sha256 je z OBSAHU (source_hash), ne ze souboru zipu, aby šel porovnat přímo
+    s příští kontrolou disku."""
+    sha = source_hash(source, kind)
+    members = _zip_members(source, kind)
+    make_zip(members, dest_zip)
+    return sha, dest_zip.stat().st_size
+
+
+def unpack_revision(zip_path: Path, target: Path, kind: str) -> None:
+    """Rozbalí revizi na target (soubor nebo složka). Předchozí obsah jde do Koše – ne přepsání
+    napřímo, ne trvalé smazání."""
+    if kind == FILE:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dir = target.parent / f".{target.name}.spm_sdilet_tmp"
+        if tmp_dir.exists():
+            recycle.to_recycle_bin([tmp_dir])
+        extract_zip(zip_path, tmp_dir)
+        extracted = next((p for p in tmp_dir.rglob("*") if p.is_file()), None)
+        if extracted is None:
+            raise ShareError(f"Revize neobsahuje žádný soubor: {zip_path}")
+        if target.exists():
+            recycle.to_recycle_bin([target])
+        os.replace(extracted, target)
+        recycle.to_recycle_bin([tmp_dir])
+    else:
+        tmp_dir = target.parent / f".{target.name}.spm_sdilet_tmp"
+        if tmp_dir.exists():
+            recycle.to_recycle_bin([tmp_dir])
+        extract_zip(zip_path, tmp_dir)
+        if target.exists():
+            recycle.to_recycle_bin([target])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp_dir, target)
+
+
+# --- správce: propojuje síťovou databázi prostoru a místní nastavení (template_links) ---------
+
+@dataclass(frozen=True)
+class PendingUpload:
+    """Vlastní položka (role upload), jejíž zdroj se od poslední nahrané revize změnil."""
+    space_id: str
+    space_name: str
+    item_id: str
+    item_name: str
+    kind: str
+    source: str          # místní cesta ke zdroji (soubor / složka)
+    sha256: str          # hash aktuálního obsahu zdroje
+
+
+@dataclass(frozen=True)
+class MissingSource:
+    """Zdroj vlastní položky (role upload) na disku chybí – nejspíš přesunutý/smazaný soubor."""
+    space_name: str
+    item_name: str
+    source: str
+
+
+@dataclass(frozen=True)
+class PendingDownload:
+    """Odebíraná položka (role download), u které je na síti novější revize, než mám staženou."""
+    space_id: str
+    space_name: str
+    item_id: str
+    item_name: str
+    kind: str
+    local_path: str
+    local_revision: int
+    server_revision: int
+    comment: str          # komentář nejnovější revize (do upozornění)
+
+
+class ShareManager:
+    """Sdílené šablony – API nad AppSettings.share_spaces / template_links a síťovými databázemi
+    jednotlivých prostorů. Místní cesta (kam/odkud) je vždy jen v template_links – v síťové
+    databázi prostoru (subscriptions) je u ní jen uživatel, počítač, role a poslední stažená /
+    nahraná revize, aby bylo vidět, kdo má šablonu aktuální."""
+
+    def __init__(self, app_settings, user: str | None = None, pc: str | None = None):
+        self.app_settings = app_settings
+        self.user = user or current_user()
+        self.pc = pc or current_pc()
+        self._full_name: str | None = None
+
+    @property
+    def display_name(self) -> str:
+        """Jak uživatele vidí ostatní – stejné pravidlo jako u projektů (přezdívka, jinak jméno
+        z Windows, jinak login)."""
+        nickname = self.app_settings.base.nickname.strip()
+        if nickname:
+            return nickname
+        if self._full_name is None:
+            self._full_name = current_full_name()
+        return self._full_name or self.user
+
+    def space_root(self, space_id: str) -> Path:
+        return Path(self.app_settings.share_space(space_id)["root"])
+
+    @contextmanager
+    def _write(self, space_root: Path, create: bool = False) -> Iterator[ShareDB]:
+        try:
+            with WriteLock(space_root, self.user, self.pc, subdir=SHARE_DIR):
+                with ShareDB.for_space(space_root, create=create) as db:
+                    with db.conn:
+                        yield db
+        except LockError as e:
+            raise ShareError(str(e)) from None
+
+    def _read(self, space_root: Path) -> ShareDB | None:
+        """Databáze k jen ke čtení; prostor bez jediné položky ji ještě nemusí mít."""
+        try:
+            return ShareDB.for_space(space_root)
+        except FileNotFoundError:
+            return None
+
+    # --- položky ---------------------------------------------------------------------
+
+    def list_items(self, space_id: str) -> list[ShareItem]:
+        db = self._read(self.space_root(space_id))
+        if db is None:
+            return []
+        with db:
+            return db.items()
+
+    def revisions(self, space_id: str, item_id: str) -> list[Revision]:
+        db = self._read(self.space_root(space_id))
+        if db is None:
+            return []
+        with db:
+            return db.revisions(item_id)
+
+    def subscribers(self, space_id: str, item_id: str) -> list[Subscription]:
+        db = self._read(self.space_root(space_id))
+        if db is None:
+            return []
+        with db:
+            return db.subscriptions(item_id)
+
+    def create_item(self, space_id: str, source: Path, kind: str, name: str, description: str) -> str:
+        """Nová položka – zabalí aktuální obsah jako revizi 1 a zaregistruje mě jako vlastníka
+        (odběr s rolí upload). Lze ji založit kdokoliv s přístupem do síťové složky prostoru."""
+        source = Path(source)
+        if kind == FILE and not source.is_file():
+            raise ShareError(f"Soubor neexistuje: {source}")
+        if kind == FOLDER and not source.is_dir():
+            raise ShareError(f"Složka neexistuje: {source}")
+        name = name.strip()
+        if not name:
+            raise ShareError("Zadejte název šablony.")
+        space_root = self.space_root(space_id)
+        with tempfile.TemporaryDirectory(prefix="spm_sdilet_") as tmp:
+            tmp_zip = Path(tmp) / "rev.zip"
+            try:
+                sha, size = pack_revision(source, kind, tmp_zip)
+            except (ScanError, ZipError, OSError) as e:
+                raise ShareError(f"Šablonu se nepodařilo zabalit: {e}") from None
+            with self._write(space_root, create=True) as db:
+                item_id = db.add_item(name, description.strip(), kind, self.user, self.pc, str(source))
+                zip_name = "rev_0001.zip"
+                dest = items_dir(space_root, item_id) / zip_name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(tmp_zip, dest)
+                db.add_revision(item_id, 1, self.user, self.pc, "Založení šablony", sha, size, zip_name)
+                db.set_subscription(item_id, self.user, self.pc, self.display_name, UPLOAD, 1)
+        self.app_settings.add_template_link(space_id, item_id, name, kind, UPLOAD, str(source))
+        self.app_settings.save()
+        return item_id
+
+    def delete_item(self, space_id: str, item_id: str) -> None:
+        """Zruší položku (jen se označí – zip revizí na síti zůstávají). Kdokoliv s přístupem
+        do prostoru (bez vlastního systému oprávnění, viz spm_config.json archivers)."""
+        with self._write(self.space_root(space_id)) as db:
+            db.delete_item(item_id)
+        for link in self.app_settings.template_links_for(space_id=space_id, item_id=item_id):
+            self.app_settings.remove_template_link(link["id"])
+        self.app_settings.save()
+
+    # --- odběr (download) -------------------------------------------------------------
+
+    def subscribe(self, space_id: str, item_id: str, local_path: Path) -> None:
+        """Nastaví položku jako odběr (download) a rovnou stáhne aktuální revizi na local_path."""
+        space_root = self.space_root(space_id)
+        db = self._read(space_root)
+        if db is None:
+            raise ShareError("Sdílený prostor na síti není dostupný.")
+        with db:
+            item = db.item(item_id)
+            if item is None:
+                raise ShareError("Položka v prostoru už neexistuje.")
+            revision = db.latest_revision(item_id)
+        if revision is None:
+            raise ShareError(f"Šablona „{item.name}“ zatím nemá žádnou revizi.")
+        local_path = Path(local_path)
+        zip_path = items_dir(space_root, item_id) / revision.zip_name
+        try:
+            unpack_revision(zip_path, local_path, item.kind)
+        except (ZipError, OSError) as e:
+            raise ShareError(f"Šablonu se nepodařilo stáhnout: {e}") from None
+        with self._write(space_root) as db:
+            db.set_subscription(item_id, self.user, self.pc, self.display_name, DOWNLOAD, revision.number)
+        self.app_settings.add_template_link(space_id, item_id, item.name, item.kind, DOWNLOAD, str(local_path))
+        self.app_settings.save()
+
+    def unsubscribe(self, space_id: str, item_id: str) -> None:
+        """Zruší odběr (ne pro vlastníka – ten položku zruší přes delete_item)."""
+        with self._write(self.space_root(space_id)) as db:
+            db.remove_subscription(item_id, self.user, self.pc)
+        for link in self.app_settings.template_links_for(space_id=space_id, item_id=item_id):
+            if link["role"] == DOWNLOAD:
+                self.app_settings.remove_template_link(link["id"])
+        self.app_settings.save()
+
+    # --- kontrola při startu / ručně ---------------------------------------------------
+
+    def pending_uploads(self) -> tuple[list[PendingUpload], list[MissingSource]]:
+        """Vlastní položky (role upload), jejichž zdroj na disku se od poslední nahrané revize
+        liší. Prostor, který není dostupný (síť), se potichu přeskočí."""
+        found, missing = [], []
+        for link in self.app_settings.template_links:
+            if link["role"] != UPLOAD:
+                continue
+            space = self.app_settings.share_space(link["space_id"])
+            if space is None:
+                continue
+            source = Path(link["local_path"])
+            exists = source.is_file() if link["kind"] == FILE else source.is_dir()
+            if not exists:
+                missing.append(MissingSource(space["name"], link["item_name"], str(source)))
+                continue
+            try:
+                db = self._read(Path(space["root"]))
+            except OSError:
+                continue  # síť nedostupná – zkusí se příště
+            if db is None:
+                continue
+            with db:
+                revision = db.latest_revision(link["item_id"])
+            if revision is None:
+                continue
+            try:
+                sha = source_hash(source, link["kind"])
+            except (ScanError, OSError):
+                continue
+            if sha != revision.sha256:
+                found.append(PendingUpload(link["space_id"], space["name"], link["item_id"],
+                                           link["item_name"], link["kind"], str(source), sha))
+        return found, missing
+
+    def commit_revision(self, pending: PendingUpload, comment: str) -> int:
+        """Nahraje novou revizi podle PendingUpload (z pending_uploads()). Vrací její číslo."""
+        space_root = self.space_root(pending.space_id)
+        with tempfile.TemporaryDirectory(prefix="spm_sdilet_") as tmp:
+            tmp_zip = Path(tmp) / "rev.zip"
+            try:
+                sha, size = pack_revision(Path(pending.source), pending.kind, tmp_zip)
+            except (ScanError, ZipError, OSError) as e:
+                raise ShareError(f"Šablonu se nepodařilo zabalit: {e}") from None
+            with self._write(space_root) as db:
+                number = db.next_revision_number(pending.item_id)
+                zip_name = f"rev_{number:04d}.zip"
+                dest = items_dir(space_root, pending.item_id) / zip_name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(tmp_zip, dest)
+                db.add_revision(pending.item_id, number, self.user, self.pc, comment.strip(), sha, size,
+                                zip_name)
+                db.set_subscription(pending.item_id, self.user, self.pc, self.display_name, UPLOAD, number)
+        return number
+
+    def pending_downloads(self) -> list[PendingDownload]:
+        """Odebírané položky (role download), u kterých je na síti novější revize."""
+        found = []
+        by_space: dict[str, list[dict]] = {}
+        for link in self.app_settings.template_links:
+            if link["role"] == DOWNLOAD:
+                by_space.setdefault(link["space_id"], []).append(link)
+        for space_id, links in by_space.items():
+            space = self.app_settings.share_space(space_id)
+            if space is None:
+                continue
+            try:
+                db = self._read(Path(space["root"]))
+            except OSError:
+                continue
+            if db is None:
+                continue
+            with db:
+                for link in links:
+                    item = db.item(link["item_id"])
+                    if item is None or item.current_revision <= 0:
+                        continue
+                    sub = db.subscription(link["item_id"], self.user, self.pc)
+                    known = sub.synced_revision if sub else 0
+                    if item.current_revision > known:
+                        latest = db.latest_revision(link["item_id"])
+                        found.append(PendingDownload(space_id, space["name"], item.item_id, item.name,
+                                                      item.kind, link["local_path"], known,
+                                                      item.current_revision,
+                                                      latest.comment if latest else ""))
+        return found
+
+    def apply_download(self, pending: PendingDownload) -> None:
+        """Stáhne nejnovější revizi podle PendingDownload (z pending_downloads())."""
+        space_root = self.space_root(pending.space_id)
+        db = self._read(space_root)
+        if db is None:
+            raise ShareError("Sdílený prostor na síti není dostupný.")
+        with db:
+            revision = db.latest_revision(pending.item_id)
+        if revision is None:
+            raise ShareError("Revize mezitím zmizela.")
+        zip_path = items_dir(space_root, pending.item_id) / revision.zip_name
+        try:
+            unpack_revision(zip_path, Path(pending.local_path), pending.kind)
+        except (ZipError, OSError) as e:
+            raise ShareError(f"Aktualizaci se nepodařilo stáhnout: {e}") from None
+        with self._write(space_root) as db:
+            db.set_subscription(pending.item_id, self.user, self.pc, self.display_name, DOWNLOAD,
+                                revision.number)

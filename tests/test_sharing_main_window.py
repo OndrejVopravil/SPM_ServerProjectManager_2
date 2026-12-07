@@ -1,0 +1,163 @@
+"""Sdílené šablony v hlavním okně: nabídka nahrání revize, upozornění na chybějící zdroj,
+tlačítko s aktualizacemi odebíraných šablon (viz spm/sharing.py, spm/gui/sharing_dialog.py)."""
+import os
+from pathlib import Path
+
+import pytest
+
+
+def write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+@pytest.fixture
+def qapp():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def window(qapp, tmp_path, monkeypatch):
+    from spm import config
+    monkeypatch.setattr(config, "APP_DIR", tmp_path / "app")
+    from spm.config import AppSettings, Settings
+    from spm.gui.main_window import MainWindow
+    app = AppSettings.from_settings(Settings(local_root=str(tmp_path / "local")), name="W")
+    w = MainWindow(app)
+    yield w, tmp_path
+    if w._name_check:
+        w._name_check.wait()
+    w.close()
+    qapp.processEvents()
+
+
+def test_offers_revision_comment_for_changed_own_item(window, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+
+    from spm.sharing import FILE
+    w, tmp_path = window
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    space_id = w.app_settings.add_share_space("Šablony", str(tmp_path / "sdileni"))
+    item_id = w.sharing.create_item(space_id, source, FILE, "X", "")
+    write(source, "v2")
+
+    monkeypatch.setattr(QInputDialog, "getMultiLineText", lambda *a, **k: ("oprava", True))
+    uploads, missing = w.sharing.pending_uploads()
+    w._on_sharing_checked((uploads, missing, []))
+    (latest, *_rest) = w.sharing.revisions(space_id, item_id)
+    assert latest.number == 2 and latest.comment == "oprava"
+
+
+def test_cancelling_comment_keeps_change_pending_for_next_check(window, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+
+    from spm.sharing import FILE
+    w, tmp_path = window
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    space_id = w.app_settings.add_share_space("Šablony", str(tmp_path / "sdileni"))
+    item_id = w.sharing.create_item(space_id, source, FILE, "X", "")
+    write(source, "v2")
+
+    monkeypatch.setattr(QInputDialog, "getMultiLineText", lambda *a, **k: ("", False))
+    uploads, missing = w.sharing.pending_uploads()
+    w._on_sharing_checked((uploads, missing, []))
+    assert w.sharing.list_items(space_id)[0].current_revision == 1   # Storno – nenahráno
+    found, _ = w.sharing.pending_uploads()
+    assert len(found) == 1 and found[0].item_id == item_id            # zkusí se příště znovu
+
+
+def test_missing_source_shows_warning(window, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from spm.sharing import FILE
+    w, tmp_path = window
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    space_id = w.app_settings.add_share_space("Šablony", str(tmp_path / "sdileni"))
+    w.sharing.create_item(space_id, source, FILE, "Sablona X", "")
+    source.unlink()
+
+    shown = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    uploads, missing = w.sharing.pending_uploads()
+    w._on_sharing_checked((uploads, missing, []))
+    assert shown and "Sablona X" in shown[0]
+
+
+def test_download_button_shows_and_applies_update(window, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from spm.config import AppSettings, Settings
+    from spm.sharing import FILE, ShareManager
+    w, tmp_path = window
+    space = tmp_path / "sdileni"
+    owner_app = AppSettings.from_settings(Settings(local_root=str(tmp_path / "owner")), name="W")
+    owner = ShareManager(owner_app, user="alice", pc="PC-alice")
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    owner_space_id = owner_app.add_share_space("Šablony", str(space))
+    item_id = owner.create_item(owner_space_id, source, FILE, "Sablona", "")
+
+    my_space_id = w.app_settings.add_share_space("Šablony", str(space))
+    target = tmp_path / "muj_disk" / "x.ini"
+    w.sharing.subscribe(my_space_id, item_id, target)
+    assert w.btn_share_update.isHidden()
+
+    write(source, "v2")
+    found, _ = owner.pending_uploads()
+    owner.commit_revision(found[0], "verze 2")
+
+    downloads = w.sharing.pending_downloads()
+    w._on_sharing_checked(([], [], downloads))
+    assert not w.btn_share_update.isHidden() and "1" in w.btn_share_update.text()
+    assert "Sablona" in w.btn_share_update.toolTip()
+
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton",
+                        lambda self: next(b for b in self.buttons() if b.text() == "Aktualizovat"))
+    w.show_share_updates()
+    assert target.read_text(encoding="utf-8") == "v2"
+    assert w.btn_share_update.isHidden()
+
+
+def test_remind_later_keeps_update_pending(window, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from spm.config import AppSettings, Settings
+    from spm.sharing import FILE, ShareManager
+    w, tmp_path = window
+    space = tmp_path / "sdileni"
+    owner_app = AppSettings.from_settings(Settings(local_root=str(tmp_path / "owner")), name="W")
+    owner = ShareManager(owner_app, user="alice", pc="PC-alice")
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    owner_space_id = owner_app.add_share_space("Šablony", str(space))
+    item_id = owner.create_item(owner_space_id, source, FILE, "Sablona", "")
+    my_space_id = w.app_settings.add_share_space("Šablony", str(space))
+    target = tmp_path / "muj_disk" / "x.ini"
+    w.sharing.subscribe(my_space_id, item_id, target)
+    write(source, "v2")
+    found, _ = owner.pending_uploads()
+    owner.commit_revision(found[0], "verze 2")
+
+    w._on_sharing_checked(([], [], w.sharing.pending_downloads()))
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton",
+                        lambda self: next(b for b in self.buttons() if b.text() == "Připomenout později"))
+    w.show_share_updates()
+    assert target.read_text(encoding="utf-8") == "v1"                # nestaženo
+    assert not w.btn_share_update.isHidden()                          # tlačítko zůstává
+
+
+def test_open_sharing_dialog_rechecks_afterwards(window, monkeypatch):
+    from spm.gui.sharing_dialog import SharingDialog
+    w, tmp_path = window
+    called = []
+    monkeypatch.setattr(SharingDialog, "exec", lambda self: called.append(True) or 0)
+    monkeypatch.setattr(w, "check_sharing", lambda force=False: called.append(force))
+    w.open_sharing()
+    assert called == [True, True]                                    # dialog, pak force=True kontrola

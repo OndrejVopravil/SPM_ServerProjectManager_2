@@ -712,13 +712,14 @@ class ProjectPanel(QWidget):
         return text
 
     def copy_path(self, scope: str) -> str:
-        """Kopírovat cestu: úplná cesta souboru / složky v místním úložišti do schránky – jen
-        u souboru nebo složky, kterou mám aktivovanou (převzatou) nebo je moje nová (viz
-        context_actions["copy_path"])."""
+        """Kopírovat cestu: cesta ke SLOŽCE v místním úložišti do schránky – u souboru jeho
+        nadřazená složka, u složky ona sama; jen u souboru nebo složky, kterou mám aktivovanou
+        (převzatou) nebo je moje nová (viz context_actions["copy_path"])."""
         if self.project is None:
             return ""
         local = self.pm.local_dir(self.project.name)
-        path = str(to_abs(local, scope))
+        folder = scope if scope.endswith("/") else scope.rpartition("/")[0]
+        path = str(to_abs(local, folder))
         QApplication.clipboard().setText(path)
         return path
 
@@ -1342,8 +1343,9 @@ class ProjectPanel(QWidget):
         act_copy_name = menu.addAction("Kopírovat název" + ("y" if len(scopes) > 1 else ""))
         act_copy_name.setToolTip("Do schránky jako text – jen název souboru nebo složky, bez cesty")
         act_copy_path = menu.addAction("Kopírovat cestu")
-        act_copy_path.setToolTip("Cesta k souboru nebo složce v místním úložišti do schránky – jen "
-                                 "u aktivovaného (převzatého) nebo vlastního nového souboru / složky")
+        act_copy_path.setToolTip("Cesta ke složce v místním úložišti do schránky (u souboru jeho "
+                                 "složka) – jen u aktivovaného (převzatého) nebo vlastního nového "
+                                 "souboru / složky")
         act_copy_path.setEnabled(enabled["copy_path"])
         act_cut = menu.addAction("Vyjmout" + many + "\tCtrl+X")
         act_cut.setEnabled(self.can_cut(scopes))

@@ -99,8 +99,11 @@ class WriteLock:
     """Krátkodobý zámek pro zápis do databáze projektu (with WriteLock(...): ...)."""
 
     def __init__(self, project_dir: Path, user: str, pc: str,
-                 timeout: float = WRITE_LOCK_TIMEOUT, stale: float = WRITE_LOCK_STALE):
-        self.path = project_dir / SPM_DIR / "write.lock"
+                 timeout: float = WRITE_LOCK_TIMEOUT, stale: float = WRITE_LOCK_STALE,
+                 subdir: str = SPM_DIR):
+        # subdir: servisní složka jiná než .spm projektu (např. sdílené šablony – sharing.SHARE_DIR)
+        self._subdir = subdir
+        self.path = project_dir / subdir / "write.lock"
         self.user, self.pc = user, pc
         self.timeout, self.stale = timeout, stale
 
@@ -155,4 +158,4 @@ class WriteLock:
 
     def moved_to(self, project_dir: Path) -> None:
         """Projektová složka byla přejmenována – zámek je teď na nové cestě."""
-        self.path = project_dir / SPM_DIR / "write.lock"
+        self.path = project_dir / self._subdir / "write.lock"

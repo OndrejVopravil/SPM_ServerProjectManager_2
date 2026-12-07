@@ -232,11 +232,17 @@ class AppSettings:
     Každá záložka je slovník {"id", "name", <WORKSPACE_FIELDS>}. view(id) vrací platné
     nastavení záložky jako `Settings`; jeho save() uloží celý soubor."""
 
-    def __init__(self, base: Settings, workspaces: list[dict], active: str = ""):
+    def __init__(self, base: Settings, workspaces: list[dict], active: str = "",
+                 share_spaces: list[dict] | None = None, template_links: list[dict] | None = None):
         self.base = base            # osobní nastavení a ui (hodnoty záložky v něm neplatí)
         self.workspaces = workspaces
         self.active = active if any(w["id"] == active for w in workspaces) else workspaces[0]["id"]
         self._views: dict[str, Settings] = {}
+        # Sdílené šablony (viz sharing.py) – síťové složky, které se NEzobrazují jako záložka
+        # (jen v okně Sdílené šablony), a osobní odkazy na položky v nich (kdo co má jako
+        # upload/download a kde to má na svém disku – to je soukromé, na síti to není).
+        self.share_spaces: list[dict] = share_spaces if share_spaces is not None else []
+        self.template_links: list[dict] = template_links if template_links is not None else []
 
     # --- záložky ---------------------------------------------------------------
 
@@ -370,6 +376,60 @@ class AppSettings:
                     found.append(f"{root} – {label} složka záložky „{w['name']}“")
         return found
 
+    # --- sdílené šablony (sharing.py) --------------------------------------------
+
+    def add_share_space(self, name: str, root: str) -> str:
+        space = {"id": uuid.uuid4().hex[:8], "name": name, "root": root}
+        self.share_spaces.append(space)
+        return space["id"]
+
+    def remove_share_space(self, space_id: str) -> None:
+        self.share_spaces = [s for s in self.share_spaces if s["id"] != space_id]
+        self.template_links = [l for l in self.template_links if l["space_id"] != space_id]
+
+    def share_space(self, space_id: str) -> dict | None:
+        return next((s for s in self.share_spaces if s["id"] == space_id), None)
+
+    def share_space_conflict(self, root: str, exclude_id: str = "") -> str | None:
+        """Sdílený prostor nesmí začínat uvnitř síťové/místní složky záložky projektů, uvnitř
+        projektu SPM, ani uvnitř jiného sdíleného prostoru (obsahovat je smí – jen ne začínat)."""
+        for w in self.workspaces:
+            if w.get("folder_root") or w.get("system"):
+                continue
+            for key, label in (("server_root", "síťové"), ("local_root", "místní")):
+                ws_root = w.get(key)
+                if ws_root and (_same_dir(root, ws_root) or _inside(root, ws_root)):
+                    return (f"Složka leží uvnitř {label} složky záložky „{w['name']}“ ({ws_root}).\n"
+                            "Sdílený prostor nesmí začínat uvnitř složky pro spolupráci.")
+        for s in self.share_spaces:
+            if s["id"] == exclude_id:
+                continue
+            if _same_dir(root, s["root"]) or _inside(root, s["root"]) or _inside(s["root"], root):
+                return f"Složka se kryje se sdíleným prostorem „{s['name']}“ ({s['root']})."
+        return project_folder_inside(root)
+
+    def add_template_link(self, space_id: str, item_id: str, item_name: str, kind: str, role: str,
+                          local_path: str) -> str:
+        link = {"id": uuid.uuid4().hex[:8], "space_id": space_id, "item_id": item_id,
+                "item_name": item_name, "kind": kind, "role": role, "local_path": local_path}
+        self.template_links = [l for l in self.template_links
+                               if not (l["space_id"] == space_id and l["item_id"] == item_id
+                                       and l["role"] == role)]  # jen jeden odkaz na roli u položky
+        self.template_links.append(link)
+        return link["id"]
+
+    def remove_template_link(self, link_id: str) -> None:
+        self.template_links = [l for l in self.template_links if l["id"] != link_id]
+
+    def template_links_for(self, space_id: str | None = None, item_id: str | None = None) -> list[dict]:
+        return [l for l in self.template_links
+               if (space_id is None or l["space_id"] == space_id)
+               and (item_id is None or l["item_id"] == item_id)]
+
+    def template_link(self, space_id: str, item_id: str, role: str) -> dict | None:
+        return next((l for l in self.template_links if l["space_id"] == space_id
+                    and l["item_id"] == item_id and l["role"] == role), None)
+
     # --- načtení a uložení ------------------------------------------------------
 
     @classmethod
@@ -409,7 +469,9 @@ class AppSettings:
                 workspaces.append({**defaults, **{k: v for k, v in w.items() if k in defaults}})
         if not workspaces:
             workspaces = [cls.new_workspace(DEFAULT_WORKSPACE_NAME)]
-        app = cls(base, workspaces, str(data.get("active_workspace") or ""))
+        share_spaces = [s for s in data.get("share_spaces") or [] if isinstance(s, dict) and s.get("id")]
+        template_links = [l for l in data.get("template_links") or [] if isinstance(l, dict) and l.get("id")]
+        app = cls(base, workspaces, str(data.get("active_workspace") or ""), share_spaces, template_links)
         if app.ensure_system_tab():  # starší uložené nastavení bez systémové záložky – doplnit a uložit
             try:
                 app.save()
@@ -429,6 +491,8 @@ class AppSettings:
         data["ui"] = self.base.ui
         data["workspaces"] = self.workspaces
         data["active_workspace"] = self.active
+        data["share_spaces"] = self.share_spaces
+        data["template_links"] = self.template_links
         path = settings_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")

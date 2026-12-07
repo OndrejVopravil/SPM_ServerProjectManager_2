@@ -116,11 +116,11 @@ def test_project_panel_suggests_and_copies_names(qapp, tmp_path, monkeypatch):
     assert panel.copy_names(["sestava/elektrody/E01.elt"]) == "E01.elt"
     assert QApplication.clipboard().text() == "E01.elt"
     assert panel.copy_names(["sestava/elektrody/", "dily/deska.elt"]) == "elektrody\ndeska.elt"
-    # Kopírovat cestu – jen u aktivovaného / vlastního nového souboru nebo celé složky
+    # Kopírovat cestu – u souboru jen cesta ke složce (bez názvu souboru), u složky ona sama
     local = pm.local_dir("Forma")
     assert panel.context_actions("dily/deska.elt")["copy_path"] is True        # mám zamčený
-    assert panel.copy_path("dily/deska.elt") == str(local / "dily" / "deska.elt")
-    assert QApplication.clipboard().text() == str(local / "dily" / "deska.elt")
+    assert panel.copy_path("dily/deska.elt") == str(local / "dily")
+    assert QApplication.clipboard().text() == str(local / "dily")
     assert panel.context_actions("dily/")["copy_path"] is True                 # jen moje soubory
     assert panel.copy_path("dily/") == str(local / "dily")
     assert panel.context_actions("sestava/elektrody/E02.elt")["copy_path"] is False   # volný soubor

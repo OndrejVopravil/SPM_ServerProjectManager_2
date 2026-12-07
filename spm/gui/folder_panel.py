@@ -319,6 +319,11 @@ class FolderPanel(QWidget):
         self.search.setMaximumWidth(300)
         self.search.textChanged.connect(self._on_search_text)
         self.found_label = QLabel()
+        # adresní řádek: ukazuje cestu nakliknuté položky; vložená/napsaná cesta (Enter) strom
+        # rozbalí a přesune na ni – typicky cesta zkopírovaná jinde přes „Kopírovat cestu“
+        self.address = QLineEdit()
+        self.address.setPlaceholderText("Cesta…")
+        self.address.returnPressed.connect(self._navigate_address)
         # jako ve stromu projektu (rozbalit vše tu není – složka může být obrovská)
         self.btn_collapse = QToolButton()
         self.btn_collapse.setIcon(tree_icon(expand=False))
@@ -348,12 +353,17 @@ class FolderPanel(QWidget):
         head.addWidget(self.search)
         head.addWidget(btn_new)
         head.addWidget(btn_explorer)
+        addr_lay = QHBoxLayout()
+        addr_lay.addWidget(QLabel("Cesta:"))
+        addr_lay.addWidget(self.address)
 
         self.model = FolderModel(self)
         self.model.setReadOnly(False)  # přejmenování přímo ve stromu (F2)
         self.model.setFilter(QDir.Filter.AllEntries | QDir.Filter.NoDotAndDotDot | QDir.Filter.Hidden)
         self.tree = FolderTree(self)
         self.tree.setModel(self.model)
+        self.tree.selectionModel().selectionChanged.connect(lambda *_a: self._update_address())
+        self.tree.selectionModel().currentChanged.connect(lambda *_a: self._update_address())
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setSortingEnabled(True)
         self.tree.sortByColumn(0, Qt.SortOrder.AscendingOrder)
@@ -379,6 +389,7 @@ class FolderPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 4, 0, 0)
         layout.addLayout(head)
+        layout.addLayout(addr_lay)
         layout.addWidget(self.tree)
 
     # --- složka ------------------------------------------------------------------
@@ -402,6 +413,7 @@ class FolderPanel(QWidget):
                                "  <span style='color:#c0392b'>(složka neexistuje)</span>"))
         if self.search.text().strip():
             self.run_search()  # jiná složka – hledat znovu
+        self._update_address()
 
     # --- hledání -----------------------------------------------------------------
 
@@ -498,6 +510,51 @@ class FolderPanel(QWidget):
         """Smí se s cestou v tomto panelu pracovat? V běžné záložce Složka jen uvnitř jejího
         kořene; v „Tento počítač“ (root=None) kdekoliv na disku."""
         return self.root is None or _same_or_inside(path, self.root)
+
+    # --- adresní řádek -----------------------------------------------------------
+
+    def _update_address(self) -> None:
+        """Adresní řádek sleduje nakliknutou položku stromu; bez výběru ukazuje kořen."""
+        index = self.tree.currentIndex()
+        if index.isValid() and self.tree.selectionModel().isSelected(index):
+            path = self.path_of(index)
+        else:
+            path = self.root
+        self.address.setText(str(path) if path is not None else "")
+
+    def _navigate_address(self) -> None:
+        """Enter v adresním řádku: rozbalí strom a přesune se na vepsanou/vloženou cestu."""
+        text = self.address.text().strip().strip('"')
+        if not text:
+            return
+        path = Path(text)
+        if not path.exists():
+            QMessageBox.warning(self, "Přejít na cestu", f"Cesta neexistuje:\n{path}")
+        elif not self._inside(path):
+            QMessageBox.warning(self, "Přejít na cestu", f"{path} je mimo tuto záložku.")
+        else:
+            self.goto(path)
+            return
+        self._update_address()  # neplatná cesta – vrátit řádek na aktuální výběr
+
+    def goto(self, path: Path) -> None:
+        """Rozbalí složky od kořene až po path a vybere ji (bez rozbalení path samotné)."""
+        folder = path if path.is_dir() else path.parent
+        root_key = _key(self._model_root()) if self.root is not None else None
+        folders = []
+        while folder != folder.parent and _key(folder) != root_key:
+            folders.append(folder)
+            folder = folder.parent
+        for f in reversed(folders):
+            self.tree.expand(self.model.index(str(f)))
+        index = self.model.index(str(path))
+        if not index.isValid():
+            return
+        self.tree.setCurrentIndex(index)
+        self.tree.selectionModel().select(
+            index, self.tree.selectionModel().SelectionFlag.ClearAndSelect
+            | self.tree.selectionModel().SelectionFlag.Rows)
+        self.tree.scrollTo(index)
 
     # --- chráněné oblasti ------------------------------------------------------------
 

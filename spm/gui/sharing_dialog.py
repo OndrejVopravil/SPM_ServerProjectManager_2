@@ -1,0 +1,426 @@
+"""Okno Sdílené šablony – správa sdílených prostorů, zveřejňování a odběr položek (viz
+spm/sharing.py). Otevírá se z hlavního okna, nezávisle na záložkách projektů."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..sharing import DOWNLOAD, FILE, FOLDER, UPLOAD, ShareError, ShareItem
+from .timeline_style import date_time
+
+REVISION_COLUMNS = ["Revize", "Kdy", "Kdo", "Komentář"]
+SUBSCRIBER_COLUMNS = ["Kdo", "Role", "Má revizi", "Aktuální", "Naposledy"]
+
+
+class NewItemDialog(QDialog):
+    """Název a popis nové sdílené položky."""
+
+    def __init__(self, title: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(420, 260)
+        self.name = QLineEdit()
+        self.description = QPlainTextEdit()
+        self.description.setPlaceholderText("Popis (nepovinný) – k čemu šablona slouží")
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Název:"))
+        layout.addWidget(self.name)
+        layout.addWidget(QLabel("Popis:"))
+        layout.addWidget(self.description, 1)
+        layout.addWidget(buttons)
+        self.name.setFocus()
+
+    def _accept(self) -> None:
+        if not self.name.text().strip():
+            QMessageBox.warning(self, self.windowTitle(), "Zadejte název.")
+            return
+        self.accept()
+
+    def values(self) -> tuple[str, str]:
+        return self.name.text().strip(), self.description.toPlainText().strip()
+
+
+class SubscribeDialog(QDialog):
+    """Kam odebíranou položku stahovat – výchozí návrh podle cesty zakladatele (item.source_hint),
+    uživatel si ji může nastavit kamkoliv."""
+
+    def __init__(self, item: ShareItem, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.kind = item.kind
+        self.setWindowTitle(f"Odebírat – {item.name}")
+        self.resize(560, 140)
+        what = "soubor" if item.kind == FILE else "složku"
+        hint = QLabel(f"Kam se má {what} stahovat. Návrh podle toho, odkud ji zveřejnil "
+                     f"zakladatel – upravte podle svého disku:")
+        hint.setWordWrap(True)
+        self.path = QLineEdit(item.source_hint)
+        browse = QPushButton("Procházet…")
+        browse.clicked.connect(self._browse)
+        row = QHBoxLayout()
+        row.addWidget(self.path, 1)
+        row.addWidget(browse)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Odebírat")
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(hint)
+        layout.addLayout(row)
+        layout.addStretch()
+        layout.addWidget(buttons)
+
+    def _browse(self) -> None:
+        if self.kind == FILE:
+            start = str(Path(self.path.text()).parent) if self.path.text() else ""
+            path, _ = QFileDialog.getSaveFileName(self, "Kam stahovat", start)
+        else:
+            path = QFileDialog.getExistingDirectory(self, "Kam stahovat", self.path.text())
+        if path:
+            self.path.setText(path)
+
+    def _accept(self) -> None:
+        if not self.path.text().strip():
+            QMessageBox.warning(self, self.windowTitle(), "Zadejte cestu.")
+            return
+        self.accept()
+
+    def local_path(self) -> str:
+        return self.path.text().strip()
+
+
+class SharingDialog(QDialog):
+    def __init__(self, manager, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.manager = manager
+        self.setWindowTitle("Sdílené šablony")
+        self.resize(1150, 680)
+
+        # --- prostory ---
+        spaces_box = QWidget()
+        slay = QVBoxLayout(spaces_box)
+        slay.setContentsMargins(0, 0, 0, 0)
+        slay.addWidget(QLabel("<b>Sdílené prostory</b>"))
+        self.spaces = QListWidget()
+        self.spaces.currentItemChanged.connect(lambda *_: self.reload_items())
+        slay.addWidget(self.spaces, 1)
+        row = QHBoxLayout()
+        btn_add_space = QPushButton("Přidat prostor…")
+        btn_add_space.clicked.connect(self.add_space)
+        btn_remove_space = QPushButton("Odebrat…")
+        btn_remove_space.clicked.connect(self.remove_space)
+        row.addWidget(btn_add_space)
+        row.addWidget(btn_remove_space)
+        slay.addLayout(row)
+
+        # --- položky ---
+        items_box = QWidget()
+        ilay = QVBoxLayout(items_box)
+        ilay.setContentsMargins(0, 0, 0, 0)
+        ilay.addWidget(QLabel("<b>Položky</b>"))
+        self.items = QListWidget()
+        self.items.currentItemChanged.connect(lambda *_: self.reload_details())
+        ilay.addWidget(self.items, 1)
+        row = QHBoxLayout()
+        btn_add_file = QPushButton("Přidat soubor…")
+        btn_add_file.clicked.connect(lambda: self.add_item(FILE))
+        btn_add_folder = QPushButton("Přidat složku…")
+        btn_add_folder.clicked.connect(lambda: self.add_item(FOLDER))
+        row.addWidget(btn_add_file)
+        row.addWidget(btn_add_folder)
+        ilay.addLayout(row)
+        self.btn_remove_item = QPushButton("Smazat položku…")
+        self.btn_remove_item.clicked.connect(self.remove_item)
+        ilay.addWidget(self.btn_remove_item)
+
+        # --- detail ---
+        detail_box = QWidget()
+        dlay = QVBoxLayout(detail_box)
+        dlay.setContentsMargins(6, 0, 0, 0)
+        self.detail_title = QLabel()
+        self.detail_title.setWordWrap(True)
+        dlay.addWidget(self.detail_title)
+        row = QHBoxLayout()
+        self.btn_subscribe = QPushButton("Odebírat…")
+        self.btn_subscribe.clicked.connect(self.subscribe_item)
+        self.btn_unsubscribe = QPushButton("Zrušit odběr…")
+        self.btn_unsubscribe.clicked.connect(self.unsubscribe_item)
+        self.btn_open = QPushButton("Otevřít umístění")
+        self.btn_open.clicked.connect(self.open_location)
+        row.addWidget(self.btn_subscribe)
+        row.addWidget(self.btn_unsubscribe)
+        row.addWidget(self.btn_open)
+        row.addStretch()
+        dlay.addLayout(row)
+        dlay.addWidget(QLabel("Revize:"))
+        self.revisions = QTableWidget(0, len(REVISION_COLUMNS))
+        self.revisions.setHorizontalHeaderLabels(REVISION_COLUMNS)
+        self._prep_table(self.revisions)
+        self.revisions.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        dlay.addWidget(self.revisions, 2)
+        dlay.addWidget(QLabel("Kdo odebírá:"))
+        self.subscribers = QTableWidget(0, len(SUBSCRIBER_COLUMNS))
+        self.subscribers.setHorizontalHeaderLabels(SUBSCRIBER_COLUMNS)
+        self._prep_table(self.subscribers)
+        dlay.addWidget(self.subscribers, 2)
+
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.addWidget(spaces_box)
+        split.addWidget(items_box)
+        split.addWidget(detail_box)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 2)
+        split.setStretchFactor(2, 3)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(split, 1)
+        layout.addWidget(buttons)
+
+        self.reload_spaces()
+
+    @staticmethod
+    def _prep_table(table: QTableWidget) -> None:
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.verticalHeader().setVisible(False)
+
+    # --- prostory ---------------------------------------------------------------------
+
+    def reload_spaces(self, select: str | None = None) -> None:
+        select = select or self._current_space_id()
+        self.spaces.blockSignals(True)
+        self.spaces.clear()
+        for space in self.manager.app_settings.share_spaces:
+            item = QListWidgetItem(space["name"])
+            item.setData(Qt.ItemDataRole.UserRole, space["id"])
+            item.setToolTip(space["root"])
+            self.spaces.addItem(item)
+        self.spaces.blockSignals(False)
+        for i in range(self.spaces.count()):
+            if self.spaces.item(i).data(Qt.ItemDataRole.UserRole) == select:
+                self.spaces.setCurrentRow(i)
+                return
+        if self.spaces.count():
+            self.spaces.setCurrentRow(0)
+        else:
+            self.reload_items()
+
+    def _current_space_id(self) -> str | None:
+        item = self.spaces.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def add_space(self) -> None:
+        root = QFileDialog.getExistingDirectory(self, "Síťová složka sdíleného prostoru")
+        if not root:
+            return
+        error = self.manager.app_settings.share_space_conflict(root)
+        if error:
+            QMessageBox.warning(self, "Přidat prostor", error)
+            return
+        name, ok = QInputDialog.getText(self, "Přidat prostor", "Název prostoru:",
+                                        QLineEdit.EchoMode.Normal, Path(root).name)
+        name = name.strip()
+        if not ok or not name:
+            return
+        space_id = self.manager.app_settings.add_share_space(name, root)
+        self.manager.app_settings.save()
+        self.reload_spaces(select=space_id)
+
+    def remove_space(self) -> None:
+        space_id = self._current_space_id()
+        if space_id is None:
+            return
+        space = self.manager.app_settings.share_space(space_id)
+        if QMessageBox.question(
+                self, "Odebrat prostor",
+                f"Odebrat prostor „{space['name']}“ ze seznamu?\n\nNa síti ({space['root']}) nic "
+                "nezmizí, jen přestanete vidět jeho položky a zruší se vaše odběry a zveřejnění "
+                "z tohoto počítače.") != QMessageBox.StandardButton.Yes:
+            return
+        self.manager.app_settings.remove_share_space(space_id)
+        self.manager.app_settings.save()
+        self.reload_spaces()
+
+    # --- položky -----------------------------------------------------------------------
+
+    def reload_items(self, select: str | None = None) -> None:
+        select = select or self._current_item_id()
+        self.items.clear()
+        space_id = self._current_space_id()
+        if space_id is None:
+            self.reload_details()
+            return
+        for it in self.manager.list_items(space_id):
+            link = self.manager.app_settings.template_link(space_id, it.item_id, UPLOAD) \
+                or self.manager.app_settings.template_link(space_id, it.item_id, DOWNLOAD)
+            # trvalý štítek role (ne průběh akce) – proto podstatné jméno, ne 1. osoba slovesa
+            role = {"upload": " – moje (vydavatel)", "download": " – cizí (odběr)"}.get(
+                link["role"] if link else "", "")
+            item = QListWidgetItem(it.name + role)
+            item.setData(Qt.ItemDataRole.UserRole, it.item_id)
+            self.items.addItem(item)
+        for i in range(self.items.count()):
+            if self.items.item(i).data(Qt.ItemDataRole.UserRole) == select:
+                self.items.setCurrentRow(i)
+                self.reload_details()
+                return
+        if self.items.count():
+            self.items.setCurrentRow(0)
+        self.reload_details()
+
+    def _current_item_id(self) -> str | None:
+        item = self.items.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def _selected(self) -> tuple[str, ShareItem] | tuple[None, None]:
+        space_id, item_id = self._current_space_id(), self._current_item_id()
+        if space_id is None or item_id is None:
+            return None, None
+        share_item = next((it for it in self.manager.list_items(space_id) if it.item_id == item_id), None)
+        return space_id, share_item
+
+    def add_item(self, kind: str) -> None:
+        space_id = self._current_space_id()
+        if space_id is None:
+            QMessageBox.information(self, "Přidat položku", "Nejdřív vyberte (nebo přidejte) prostor.")
+            return
+        if kind == FILE:
+            source, _ = QFileDialog.getOpenFileName(self, "Soubor k zveřejnění")
+        else:
+            source = QFileDialog.getExistingDirectory(self, "Složka k zveřejnění")
+        if not source:
+            return
+        dlg = NewItemDialog("Přidat soubor" if kind == FILE else "Přidat složku", self)
+        dlg.name.setText(Path(source).stem if kind == FILE else Path(source).name)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        name, description = dlg.values()
+        try:
+            item_id = self.manager.create_item(space_id, Path(source), kind, name, description)
+        except ShareError as e:
+            QMessageBox.critical(self, "Přidat položku", str(e))
+            return
+        self.reload_items(select=item_id)
+
+    def remove_item(self) -> None:
+        space_id, item = self._selected()
+        if item is None:
+            return
+        if QMessageBox.question(
+                self, "Smazat položku",
+                f"Zrušit sdílenou položku „{item.name}“?\n\nStarší revize na síti zůstanou, jen se "
+                "položka přestane nabízet; vaše vlastní odběry/zveřejnění k ní se zruší.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.manager.delete_item(space_id, item.item_id)
+        self.reload_items()
+
+    # --- detail, odběr -------------------------------------------------------------------
+
+    def reload_details(self) -> None:
+        space_id, item = self._selected()
+        self.revisions.setRowCount(0)
+        self.subscribers.setRowCount(0)
+        if item is None:
+            self.detail_title.setText("")
+            for b in (self.btn_subscribe, self.btn_unsubscribe, self.btn_open, self.btn_remove_item):
+                b.setEnabled(False)
+            return
+        self.btn_remove_item.setEnabled(True)
+        what = "Soubor" if item.kind == FILE else "Složka"
+        self.detail_title.setText(f"<b>{item.name}</b> ({what}, revize {item.current_revision})"
+                                  + (f"<br>{item.description}" if item.description else ""))
+        upload_link = self.manager.app_settings.template_link(space_id, item.item_id, UPLOAD)
+        download_link = self.manager.app_settings.template_link(space_id, item.item_id, DOWNLOAD)
+        self.btn_subscribe.setEnabled(upload_link is None and download_link is None)
+        self.btn_unsubscribe.setEnabled(download_link is not None)
+        self.btn_open.setEnabled(upload_link is not None or download_link is not None)
+
+        for rev in self.manager.revisions(space_id, item.item_id):
+            r = self.revisions.rowCount()
+            self.revisions.insertRow(r)
+            values = [str(rev.number), date_time(rev.created_at), rev.user, rev.comment]
+            for c, v in enumerate(values):
+                self.revisions.setItem(r, c, QTableWidgetItem(v))
+        self.revisions.resizeColumnsToContents()
+
+        for sub in self.manager.subscribers(space_id, item.item_id):
+            r = self.subscribers.rowCount()
+            self.subscribers.insertRow(r)
+            role = "Zveřejňuje" if sub.role == UPLOAD else "Odebírá"
+            current = "ano" if sub.synced_revision >= item.current_revision else "ne"
+            values = [sub.label, role, str(sub.synced_revision), current,
+                     date_time(sub.synced_at) if sub.synced_at else ""]
+            for c, v in enumerate(values):
+                self.subscribers.setItem(r, c, QTableWidgetItem(v))
+        self.subscribers.resizeColumnsToContents()
+
+    def subscribe_item(self) -> None:
+        space_id, item = self._selected()
+        if item is None:
+            return
+        dlg = SubscribeDialog(item, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            self.manager.subscribe(space_id, item.item_id, Path(dlg.local_path()))
+        except ShareError as e:
+            QMessageBox.critical(self, "Odebírat", str(e))
+            return
+        self.reload_details()
+
+    def unsubscribe_item(self) -> None:
+        space_id, item = self._selected()
+        if item is None:
+            return
+        if QMessageBox.question(self, "Zrušit odběr", f"Zrušit odběr „{item.name}“? Místní stažená "
+                                "kopie zůstane, jen se dál nebude nabízet aktualizace.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.manager.unsubscribe(space_id, item.item_id)
+        self.reload_details()
+
+    def open_location(self) -> None:
+        space_id, item = self._selected()
+        if item is None:
+            return
+        link = self.manager.app_settings.template_link(space_id, item.item_id, UPLOAD) \
+            or self.manager.app_settings.template_link(space_id, item.item_id, DOWNLOAD)
+        if link is None:
+            return
+        path = Path(link["local_path"])
+        target = path if path.is_dir() else path.parent
+        try:
+            os.startfile(target)  # noqa: S606
+        except OSError as e:
+            QMessageBox.warning(self, "Otevřít umístění", str(e))

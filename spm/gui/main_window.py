@@ -69,6 +69,8 @@ from ..scripting.runtime import ScriptEnv, ScriptSession, clear_stale_marks, off
 from .comment_dialog import CommentDialog
 from .script_ui import GuiScriptUI
 from .scripts_dialog import ScriptsDialog
+from ..sharing import PendingDownload, PendingUpload, ShareError, ShareManager
+from .sharing_dialog import SharingDialog
 from .. import archive, recycle, storage, usage
 from .. import messages as msgs_mod
 from ..messages import MessageStore
@@ -220,6 +222,38 @@ class UsageCheck(QObject):
             self.thread.join(timeout)
 
 
+class SharingCheck(QObject):
+    """Kontrola sdílených šablon na pozadí – při spuštění i ručně (viz sharing.py)."""
+
+    done = Signal(object)  # (pending_uploads, missing_sources, pending_downloads) nebo None při chybě
+
+    def __init__(self, parent: QObject):
+        super().__init__(parent)
+        self.thread: threading.Thread | None = None
+
+    def running(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self, manager: ShareManager) -> None:
+        def run() -> None:
+            try:
+                uploads, missing = manager.pending_uploads()
+                downloads = manager.pending_downloads()
+                result = (uploads, missing, downloads)
+            except OSError:
+                result = None
+            try:
+                self.done.emit(result)
+            except RuntimeError:  # okno mezitím zaniklo
+                pass
+        self.thread = threading.Thread(target=run, daemon=True, name="SPM-sdileni")
+        self.thread.start()
+
+    def wait(self, timeout: float | None = None) -> None:
+        if self.thread is not None:
+            self.thread.join(timeout)
+
+
 class NameCheckThread(QThread):
     """Kontrola nepovolených znaků v názvech – prochází složky na serveru, proto mimo GUI vlákno."""
 
@@ -297,6 +331,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         # celé nastavení se záložkami; samotné Settings (testy) = jedna záložka
         self.app_settings = settings if isinstance(settings, AppSettings) else AppSettings.from_settings(settings)
+        self.sharing = ShareManager(self.app_settings)  # sdílené šablony – nezávisí na záložce
         # dva panely (druhý jen v režimu „Dva panely“); okno pracuje s aktuálním panelem
         self.panes = [Pane(0), Pane(1)]
         self.pane = self.active_pane = self.panes[0]
@@ -321,6 +356,9 @@ class MainWindow(QMainWindow):
         self._usage_check = UsageCheck(self)
         self._usage_check.done.connect(self._on_update_info)
         self._update_info: usage.UpdateInfo | None = None
+        self._sharing_check = SharingCheck(self)
+        self._sharing_check.done.connect(self._on_sharing_checked)
+        self._pending_downloads: list[PendingDownload] = []
         self._messages_pending = 0
         # návrat do aplikace z jiné (klepnutí, Alt+Tab, hlavní panel) -> obnovit seznam
         QGuiApplication.instance().applicationStateChanged.connect(self._on_app_state)
@@ -360,6 +398,9 @@ class MainWindow(QMainWindow):
                                  "záložka; soubory mezi nimi lze kopírovat a přetahovat")
         self.act_dual.toggled.connect(lambda on: self.set_dual(on))
         tb.addAction(self.act_dual)
+        self._action(tb, "Sdílené šablony", self.open_sharing,
+                    tip="Zveřejňování a odběr sdílených souborů/složek (šablony, nastavení…) "
+                        "mezi uživateli – nezávisle na záložkách")
         self._action(tb, "Nastavení", self.open_settings)
 
         # Popisky zkratek: v liště „Obnovit (F5)“, v kontextové nabídce zarovnaně vpravo.
@@ -424,6 +465,12 @@ class MainWindow(QMainWindow):
         self.btn_update.setStyleSheet("QToolButton { color: #2f80ed; font-weight: bold; }")
         self.btn_update.clicked.connect(lambda: self.show_update())
         self.btn_update.hide()
+        # aktualizace odebíraných sdílených šablon čekající na potvrzení (viz sharing.py)
+        self.btn_share_update = QToolButton()
+        self.btn_share_update.setAutoRaise(True)
+        self.btn_share_update.setStyleSheet("QToolButton { color: #2f80ed; font-weight: bold; }")
+        self.btn_share_update.clicked.connect(lambda: self.show_share_updates())
+        self.btn_share_update.hide()
         # staré odsunuté / obnovené místní složky (<projekt>_puvodni_ / _obnova_<datum>) – úklid
         self.btn_old_copies = QToolButton()
         self.btn_old_copies.setAutoRaise(True)
@@ -438,6 +485,7 @@ class MainWindow(QMainWindow):
         status_lay = QHBoxLayout(self.status_box)
         status_lay.setContentsMargins(0, 0, 0, 0)
         status_lay.addWidget(self.btn_update)
+        status_lay.addWidget(self.btn_share_update)
         status_lay.addWidget(self.btn_old_copies)
         status_lay.addWidget(self.btn_for_me)
         status_lay.addWidget(self.status_label)
@@ -849,6 +897,7 @@ class MainWindow(QMainWindow):
                 if self.settings.ui.get("notes.detached" + pane.key) == "1":
                     self.toggle_notes_detached()
         QTimer.singleShot(USAGE_DELAY_MS, self.check_usage)  # až po načtení seznamu projektů
+        QTimer.singleShot(USAGE_DELAY_MS, self.check_sharing)
 
     def _update_status_bar(self) -> None:
         with self.on_pane(self.active_pane):  # stavový řádek patří aktivnímu panelu
@@ -1818,6 +1867,7 @@ class MainWindow(QMainWindow):
         self._closing = True  # výsledky vláken na pozadí už nezobrazovat
         self._messages_check.wait(5)
         self._usage_check.wait(1)
+        self._sharing_check.wait(1)
         if self._messages_window is not None:
             save_geometry(self.settings, "messages_window", self._messages_window)
             self._messages_window.close()
@@ -3318,6 +3368,82 @@ class MainWindow(QMainWindow):
             self.btn_update.hide()
             return "skip"
         return "later" if clicked is later else ""
+
+    # --- sdílené šablony (sharing.py) --------------------------------------------------
+
+    def open_sharing(self) -> None:
+        dlg = SharingDialog(self.sharing, self)
+        self._exec_dialog(dlg, "sharing")
+        dlg.deleteLater()
+        self.check_sharing(force=True)  # mohlo přibýt/zmizet co nahrát nebo stáhnout
+
+    def check_sharing(self, force: bool = False) -> None:
+        """Vlastní změněné šablony (role upload) se nabídnou k nahrání nové revize; u odebíraných
+        (role download) se upozorní na dostupnou aktualizaci. Při startu i ručně (po úpravě
+        v okně Sdílené šablony); prostor, který není dostupný (síť), se potichu přeskočí."""
+        if self._closing or (self._sharing_check.running() and not force):
+            return
+        self._sharing_check.start(self.sharing)
+
+    def _on_sharing_checked(self, result) -> None:
+        if self._closing or result is None:
+            return
+        uploads, missing, downloads = result
+        if missing:
+            lines = "\n".join(f"„{m.item_name}“ ({m.space_name}): {m.source}" for m in missing)
+            QMessageBox.warning(
+                self, "Sdílené šablony",
+                "Zdroj těchto zveřejněných šablon na disku chybí (přesunutý nebo smazaný soubor) "
+                "– nenahrává se, dokud cestu neopravíte v okně Sdílené šablony:\n\n" + lines)
+        for pending in uploads:
+            self._offer_share_revision(pending)
+        self._pending_downloads = downloads
+        self.btn_share_update.setVisible(bool(downloads))
+        if downloads:
+            self.btn_share_update.setText(f"Aktualizace šablon ({len(downloads)})")
+            self.btn_share_update.setToolTip(
+                "Novější verze k dispozici: " + ", ".join(d.item_name for d in downloads)
+                + " – klepnutím aktualizujete")
+
+    def _offer_share_revision(self, pending: PendingUpload) -> None:
+        comment, ok = QInputDialog.getMultiLineText(
+            self, f"Nahrát revizi – {pending.item_name}",
+            f"Sdílená šablona „{pending.item_name}“ ({pending.space_name}) se od poslední nahrané "
+            "revize změnila. Popis této revize:")
+        if not ok:
+            return  # zkusí se znovu při příštím spuštění / ruční kontrole
+        try:
+            self.sharing.commit_revision(pending, comment)
+        except ShareError as e:
+            QMessageBox.critical(self, "Sdílené šablony", str(e))
+
+    def show_share_updates(self) -> None:
+        """Klepnutí na tlačítko ve stavovém řádku: nabídne stažení novějších revizí odebíraných
+        šablon (Aktualizovat), nebo nic (Připomenout později – zeptá se znovu příště)."""
+        downloads = self._pending_downloads
+        if not downloads:
+            return
+        lines = "\n".join(f"„{d.item_name}“ ({d.space_name})" + (f" – {d.comment}" if d.comment else "")
+                          for d in downloads)
+        box = QMessageBox(QMessageBox.Icon.Information, "Aktualizace sdílených šablon",
+                          f"K dispozici je novější verze:\n\n{lines}", parent=self)
+        update = box.addButton("Aktualizovat", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Připomenout později", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(update)
+        box.exec()
+        if box.clickedButton() is not update:
+            return
+        errors = []
+        for pending in downloads:
+            try:
+                self.sharing.apply_download(pending)
+            except ShareError as e:
+                errors.append(f"„{pending.item_name}“: {e}")
+        self._pending_downloads = []
+        self.btn_share_update.hide()
+        if errors:
+            QMessageBox.warning(self, "Aktualizace sdílených šablon",
+                                "Některé aktualizace se nepovedly:\n\n" + "\n".join(errors))
 
     def open_notes(self, name: str | None = None) -> NotesPanel | None:
         """Zobrazí poznámky projektu (záložku vedle stromu, nebo odpojené okno)."""
