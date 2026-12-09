@@ -4,11 +4,13 @@ spm/sharing.py). Otevírá se z hlavního okna, nezávisle na záložkách proje
 from __future__ import annotations
 
 import os
+from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -65,6 +67,78 @@ class NewItemDialog(QDialog):
 
     def values(self) -> tuple[str, str]:
         return self.name.text().strip(), self.description.toPlainText().strip()
+
+
+class EditItemDialog(NewItemDialog):
+    """Úprava položky: název, popis a referenční cesta (výchozí návrh pro nové odběratele –
+    vidí všichni) a moje místní cesta – odkud se šablona nahrává, nebo kam se stahuje (jen
+    tento počítač). U zveřejňované je zdroj zároveň referenční cestou – jedno pole."""
+
+    def __init__(self, item: ShareItem, link: dict | None, parent: QWidget | None = None):
+        super().__init__(f"Upravit – {item.name}", parent)
+        self.resize(560, 380)
+        self.kind = item.kind
+        self.role = link["role"] if link else None
+        self.name.setText(item.name)
+        self.description.setPlainText(item.description)
+        what = "soubor" if item.kind == FILE else "složka"
+        self.path: QLineEdit | None = None
+        self.hint: QLineEdit | None = None
+        if self.role != UPLOAD:
+            self.hint = self._path_row(
+                f"Referenční cesta ({what}) – výchozí návrh, kam si položku stáhnou noví odběratelé "
+                "(vidí všichni):", item.source_hint, must_exist=False)
+        if self.role == UPLOAD:
+            self.path = self._path_row(
+                f"Odkud se nahrává ({what} na tomto počítači) – změny v něm se nabídnou jako nová "
+                "revize; zároveň referenční cesta pro nové odběratele:", link["local_path"], must_exist=True)
+        elif self.role == DOWNLOAD:
+            self.path = self._path_row(
+                f"Kam se stahuje ({what} na tomto počítači) – při změně se sem rovnou stáhne aktuální "
+                "revize:", link["local_path"], must_exist=False)
+        else:
+            note = QLabel("Tento počítač položku nezveřejňuje ani neodebírá – místní cesta se nastaví "
+                          "až tlačítkem Odebírat… nebo Zveřejňovat odtud….")
+            note.setWordWrap(True)
+            self.layout().insertWidget(self.layout().count() - 1, note)
+
+    def _path_row(self, text: str, value: str, must_exist: bool) -> QLineEdit:
+        label = QLabel(text)
+        label.setWordWrap(True)
+        edit = QLineEdit(value)
+        browse = QPushButton("Procházet…")
+        browse.clicked.connect(lambda: self._browse(edit, must_exist))
+        row = QHBoxLayout()
+        row.addWidget(edit, 1)
+        row.addWidget(browse)
+        layout = self.layout()
+        layout.insertWidget(layout.count() - 1, label)
+        layout.insertLayout(layout.count() - 1, row)
+        return edit
+
+    def _browse(self, edit: QLineEdit, must_exist: bool) -> None:
+        current = edit.text().strip()
+        if self.kind == FOLDER:
+            path = QFileDialog.getExistingDirectory(self, self.windowTitle(), current)
+        elif must_exist:
+            path, _ = QFileDialog.getOpenFileName(self, self.windowTitle(), current)
+        else:
+            path, _ = QFileDialog.getSaveFileName(self, self.windowTitle(), current)
+        if path:
+            edit.setText(os.path.normpath(path))
+
+    def _accept(self) -> None:
+        if self.path is not None and not self.path.text().strip():
+            QMessageBox.warning(self, self.windowTitle(), "Zadejte cestu.")
+            return
+        super()._accept()
+
+    def local_path(self) -> str | None:
+        return self.path.text().strip() if self.path is not None else None
+
+    def source_hint(self) -> str | None:
+        """Referenční cesta (None = pole tu není – u zveřejňované ji určuje zdroj)."""
+        return self.hint.text().strip() if self.hint is not None else None
 
 
 class SubscribeDialog(QDialog):
@@ -146,6 +220,7 @@ class SharingDialog(QDialog):
         ilay.addWidget(QLabel("<b>Položky</b>"))
         self.items = QListWidget()
         self.items.currentItemChanged.connect(lambda *_: self.reload_details())
+        self.items.itemDoubleClicked.connect(lambda *_: self.edit_item())
         ilay.addWidget(self.items, 1)
         row = QHBoxLayout()
         btn_add_file = QPushButton("Přidat soubor…")
@@ -155,9 +230,15 @@ class SharingDialog(QDialog):
         row.addWidget(btn_add_file)
         row.addWidget(btn_add_folder)
         ilay.addLayout(row)
+        self.btn_edit_item = QPushButton("Upravit…")
+        self.btn_edit_item.setToolTip("Název a popis položky, místní cesta – odkud se nahrává / kam se stahuje")
+        self.btn_edit_item.clicked.connect(self.edit_item)
         self.btn_remove_item = QPushButton("Smazat položku…")
         self.btn_remove_item.clicked.connect(self.remove_item)
-        ilay.addWidget(self.btn_remove_item)
+        row = QHBoxLayout()
+        row.addWidget(self.btn_edit_item)
+        row.addWidget(self.btn_remove_item)
+        ilay.addLayout(row)
 
         # --- detail ---
         detail_box = QWidget()
@@ -171,10 +252,15 @@ class SharingDialog(QDialog):
         self.btn_subscribe.clicked.connect(self.subscribe_item)
         self.btn_unsubscribe = QPushButton("Zrušit odběr…")
         self.btn_unsubscribe.clicked.connect(self.unsubscribe_item)
+        self.btn_adopt = QPushButton("Zveřejňovat odtud…")
+        self.btn_adopt.setToolTip("Tento počítač bude k položce nahrávat nové revize – např. po ztrátě "
+                                  "nastavení u zakladatele nebo při práci z jiného počítače")
+        self.btn_adopt.clicked.connect(self.adopt_item)
         self.btn_open = QPushButton("Otevřít umístění")
         self.btn_open.clicked.connect(self.open_location)
         row.addWidget(self.btn_subscribe)
         row.addWidget(self.btn_unsubscribe)
+        row.addWidget(self.btn_adopt)
         row.addWidget(self.btn_open)
         row.addStretch()
         dlay.addLayout(row)
@@ -332,6 +418,28 @@ class SharingDialog(QDialog):
             return
         self.reload_items(select=item_id)
 
+    def edit_item(self) -> None:
+        space_id, item = self._selected()
+        if item is None:
+            return
+        link = self.manager.app_settings.template_link(space_id, item.item_id, UPLOAD) \
+            or self.manager.app_settings.template_link(space_id, item.item_id, DOWNLOAD)
+        dlg = EditItemDialog(item, link, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        name, description = dlg.values()
+        path = dlg.local_path()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)  # u odběru se stahuje
+        try:
+            self.manager.edit_item(space_id, item.item_id, name, description,
+                                   Path(path) if path else None, dlg.source_hint())
+        except ShareError as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Upravit položku", str(e))
+            return
+        QApplication.restoreOverrideCursor()
+        self.reload_items(select=item.item_id)
+
     def remove_item(self) -> None:
         space_id, item = self._selected()
         if item is None:
@@ -353,17 +461,22 @@ class SharingDialog(QDialog):
         self.subscribers.setRowCount(0)
         if item is None:
             self.detail_title.setText("")
-            for b in (self.btn_subscribe, self.btn_unsubscribe, self.btn_open, self.btn_remove_item):
+            for b in (self.btn_subscribe, self.btn_unsubscribe, self.btn_adopt, self.btn_open,
+                      self.btn_edit_item, self.btn_remove_item):
                 b.setEnabled(False)
             return
+        self.btn_edit_item.setEnabled(True)
         self.btn_remove_item.setEnabled(True)
         what = "Soubor" if item.kind == FILE else "Složka"
-        self.detail_title.setText(f"<b>{item.name}</b> ({what}, revize {item.current_revision})"
-                                  + (f"<br>{item.description}" if item.description else ""))
+        self.detail_title.setText(
+            f"<b>{escape(item.name)}</b> ({what}, revize {item.current_revision})"
+            + (f"<br>{escape(item.description)}" if item.description else "")
+            + (f"<br><small>Referenční cesta: {escape(item.source_hint)}</small>" if item.source_hint else ""))
         upload_link = self.manager.app_settings.template_link(space_id, item.item_id, UPLOAD)
         download_link = self.manager.app_settings.template_link(space_id, item.item_id, DOWNLOAD)
         self.btn_subscribe.setEnabled(upload_link is None and download_link is None)
         self.btn_unsubscribe.setEnabled(download_link is not None)
+        self.btn_adopt.setEnabled(upload_link is None)
         self.btn_open.setEnabled(upload_link is not None or download_link is not None)
 
         for rev in self.manager.revisions(space_id, item.item_id):
@@ -409,6 +522,52 @@ class SharingDialog(QDialog):
             return
         self.manager.unsubscribe(space_id, item.item_id)
         self.reload_details()
+
+    def adopt_item(self) -> None:
+        """Zveřejňovat existující položku z tohoto počítače – po výběru zdroje a potvrzení."""
+        space_id, item = self._selected()
+        if item is None:
+            return
+        start = item.source_hint
+        if item.kind == FILE:
+            source, _ = QFileDialog.getOpenFileName(self, f"Zdroj šablony „{item.name}“", start)
+        else:
+            source = QFileDialog.getExistingDirectory(self, f"Zdroj šablony „{item.name}“", start)
+        if not source:
+            return
+        source = os.path.normpath(source)
+        if not self._confirm_adopt(space_id, item, source):
+            return
+        try:
+            self.manager.adopt_upload(space_id, item.item_id, Path(source))
+        except ShareError as e:
+            QMessageBox.critical(self, "Zveřejňovat odtud", str(e))
+            return
+        self.reload_items(select=item.item_id)
+
+    def _confirm_adopt(self, space_id: str, item: ShareItem, source: str) -> bool:
+        others = [s.label for s in self.manager.subscribers(space_id, item.item_id)
+                  if s.role == UPLOAD and not s.is_mine(self.manager.user, self.manager.pc)]
+        subscribed = self.manager.app_settings.template_link(space_id, item.item_id, DOWNLOAD) is not None
+        points = [
+            "Změny v tomto zdroji se budou nahrávat jako nové revize – dostanou je všichni odběratelé.",
+            f"Liší-li se zdroj od poslední revize ({item.current_revision}), nabídne se jeho nahrání "
+            "při příští kontrole (otevření tohoto okna nebo spuštění SPM).",
+            "Referenční cesta pro nové odběratele se změní na tento zdroj.",
+        ]
+        if others:
+            points.append("Položku už zveřejňuje: " + ", ".join(others)
+                          + " – revize nahrané odtud i odtamtud se budou navzájem přepisovat.")
+        if subscribed:
+            points.append("Odběr této položky na tomto počítači se zruší (stažená kopie zůstane).")
+        box = QMessageBox(QMessageBox.Icon.Warning, "Zveřejňovat odtud",
+                          f"Opravdu zveřejňovat „{item.name}“ z tohoto počítače?\n\nZdroj: {source}\n\n"
+                          + "\n".join(f"• {p}" for p in points), parent=self)
+        yes = box.addButton("Zveřejňovat odtud", QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Zrušit", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is yes
 
     def open_location(self) -> None:
         space_id, item = self._selected()

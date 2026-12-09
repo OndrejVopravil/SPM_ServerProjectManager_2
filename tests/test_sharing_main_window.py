@@ -153,11 +153,81 @@ def test_remind_later_keeps_update_pending(window, monkeypatch):
     assert not w.btn_share_update.isHidden()                          # tlačítko zůstává
 
 
-def test_open_sharing_dialog_rechecks_afterwards(window, monkeypatch):
+def test_open_sharing_offers_new_revision_before_dialog(window, monkeypatch):
+    """Změněná vlastní šablona se nabídne k nahrání při otevření okna (ne až po zavření)."""
+    from PySide6.QtWidgets import QInputDialog
+
     from spm.gui.sharing_dialog import SharingDialog
+    from spm.sharing import FILE
     w, tmp_path = window
-    called = []
-    monkeypatch.setattr(SharingDialog, "exec", lambda self: called.append(True) or 0)
-    monkeypatch.setattr(w, "check_sharing", lambda force=False: called.append(force))
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    space_id = w.app_settings.add_share_space("Šablony", str(tmp_path / "sdileni"))
+    item_id = w.sharing.create_item(space_id, source, FILE, "X", "")
+    write(source, "v2")
+
+    order = []
+    monkeypatch.setattr(QInputDialog, "getMultiLineText",
+                        lambda *a, **k: order.append("komentář") or ("oprava", True))
+    monkeypatch.setattr(SharingDialog, "exec", lambda self: order.append("okno") or 0)
     w.open_sharing()
-    assert called == [True, True]                                    # dialog, pak force=True kontrola
+    assert order == ["komentář", "okno"]
+    assert w.sharing.revisions(space_id, item_id)[0].number == 2
+
+
+def test_open_sharing_offers_download_before_dialog(window, monkeypatch):
+    """Novější revize odebírané šablony se nabídne ke stažení při otevření okna."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from spm.config import AppSettings, Settings
+    from spm.gui.sharing_dialog import SharingDialog
+    from spm.sharing import FILE, ShareManager
+    w, tmp_path = window
+    space = tmp_path / "sdileni"
+    owner_app = AppSettings.from_settings(Settings(local_root=str(tmp_path / "owner")), name="W")
+    owner = ShareManager(owner_app, user="alice", pc="PC-alice")
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    item_id = owner.create_item(owner_app.add_share_space("Šablony", str(space)), source, FILE, "Sablona", "")
+    target = tmp_path / "muj_disk" / "x.ini"
+    w.sharing.subscribe(w.app_settings.add_share_space("Šablony", str(space)), item_id, target)
+    write(source, "v2")
+    found, _ = owner.pending_uploads()
+    owner.commit_revision(found[0], "verze 2")
+
+    order = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: order.append("nabídka") or 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton",
+                        lambda self: next(b for b in self.buttons() if b.text() == "Aktualizovat"))
+    monkeypatch.setattr(SharingDialog, "exec", lambda self: order.append("okno") or 0)
+    w.open_sharing()
+    assert order == ["nabídka", "okno"]
+    assert target.read_text(encoding="utf-8") == "v2"
+    assert w.btn_share_update.isHidden()
+
+
+def test_background_check_result_dropped_after_cancel(qapp):
+    """Výsledek kontroly na pozadí, která běžela při otevření okna, se zahodí – jinak by se
+    tatáž revize nabídla k nahrání podruhé."""
+    import threading
+
+    from spm.gui.main_window import SharingCheck
+    release = threading.Event()
+
+    class SlowManager:
+        def pending_uploads(self):
+            release.wait(5)
+            return [], []
+
+        def pending_downloads(self):
+            return []
+
+    check = SharingCheck(None)
+    got = []
+    check.done.connect(got.append)
+    check.start(SlowManager())
+    check.cancel()
+    release.set()
+    check.wait(5)
+    qapp.processEvents()
+    assert got == []

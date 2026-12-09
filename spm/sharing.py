@@ -242,9 +242,11 @@ class ShareDB:
         sql += " ORDER BY name COLLATE NOCASE"
         return [_item(r) for r in self.conn.execute(sql)]
 
-    def item(self, item_id: str) -> ShareItem | None:
+    def item(self, item_id: str, include_deleted: bool = True) -> ShareItem | None:
         row = self.conn.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
-        return _item(row) if row else None
+        if row is None or (row["deleted"] and not include_deleted):
+            return None
+        return _item(row)
 
     def add_item(self, name: str, description: str, kind: str, user: str, pc: str,
                 source_hint: str = "") -> str:
@@ -258,6 +260,9 @@ class ShareDB:
     def set_item_text(self, item_id: str, name: str, description: str) -> None:
         self.conn.execute("UPDATE items SET name = ?, description = ? WHERE item_id = ?",
                           (name, description, item_id))
+
+    def set_source_hint(self, item_id: str, source_hint: str) -> None:
+        self.conn.execute("UPDATE items SET source_hint = ? WHERE item_id = ?", (source_hint, item_id))
 
     def delete_item(self, item_id: str) -> None:
         self.conn.execute("UPDATE items SET deleted = 1 WHERE item_id = ?", (item_id,))
@@ -495,6 +500,68 @@ class ShareManager:
         self.app_settings.save()
         return item_id
 
+    def edit_item(self, space_id: str, item_id: str, name: str, description: str,
+                  local_path: Path | None = None, source_hint: str | None = None) -> None:
+        """Úprava položky: název, popis a referenční cesta source_hint (síťová databáze – uvidí
+        všichni; None = beze změny) a moje místní cesta (jen tento počítač). Nový zdroj
+        zveřejňované šablony se s poslední revizí porovná při příští kontrole a stane se i
+        referenční cestou; do nové cesty odebírané se rovnou stáhne aktuální revize."""
+        name = name.strip()
+        if not name:
+            raise ShareError("Zadejte název šablony.")
+        upload = self.app_settings.template_link(space_id, item_id, UPLOAD)
+        download = self.app_settings.template_link(space_id, item_id, DOWNLOAD)
+        link = upload or download
+        moved = (local_path is not None and link is not None
+                 and os.path.normcase(str(local_path)) != os.path.normcase(link["local_path"]))
+        if moved and upload is not None:
+            local_path = Path(local_path)
+            if link["kind"] == FILE and not local_path.is_file():
+                raise ShareError(f"Soubor neexistuje: {local_path}")
+            if link["kind"] == FOLDER and not local_path.is_dir():
+                raise ShareError(f"Složka neexistuje: {local_path}")
+        if moved and download is not None:
+            self.subscribe(space_id, item_id, Path(local_path))  # nejdřív stáhnout – při chybě beze změn
+        with self._write(self.space_root(space_id)) as db:
+            item = db.item(item_id, include_deleted=False)
+            if item is None:
+                raise ShareError("Položka v prostoru už neexistuje.")
+            db.set_item_text(item_id, name, description.strip())
+            if moved and upload is not None:
+                db.set_source_hint(item_id, str(local_path))  # návrh cesty pro nové odběratele
+            elif source_hint is not None:
+                db.set_source_hint(item_id, source_hint.strip())
+        if moved and upload is not None:
+            self.app_settings.add_template_link(space_id, item_id, name, item.kind, UPLOAD, str(local_path))
+        for l in self.app_settings.template_links_for(space_id=space_id, item_id=item_id):
+            l["item_name"] = name
+        self.app_settings.save()
+
+    def adopt_upload(self, space_id: str, item_id: str, source: Path) -> None:
+        """Zveřejňovat existující položku z tohoto počítače: zdroj source se stane místem, odkud
+        se nahrávají nové revize (a referenční cestou pro nové odběratele). Případný můj odběr
+        téže položky se tím ruší (stažená kopie zůstane). Liší-li se zdroj od poslední revize,
+        nabídne se jeho nahrání při příští kontrole (pending_uploads)."""
+        source = Path(source)
+        upload = self.app_settings.template_link(space_id, item_id, UPLOAD)
+        if upload is not None:
+            raise ShareError("Tento počítač už položku zveřejňuje – cestu zdroje změňte v Upravit….")
+        with self._write(self.space_root(space_id)) as db:
+            item = db.item(item_id, include_deleted=False)
+            if item is None:
+                raise ShareError("Položka v prostoru už neexistuje.")
+            if item.kind == FILE and not source.is_file():
+                raise ShareError(f"Soubor neexistuje: {source}")
+            if item.kind == FOLDER and not source.is_dir():
+                raise ShareError(f"Složka neexistuje: {source}")
+            db.set_subscription(item_id, self.user, self.pc, self.display_name, UPLOAD, item.current_revision)
+            db.set_source_hint(item_id, str(source))
+        download = self.app_settings.template_link(space_id, item_id, DOWNLOAD)
+        if download is not None:
+            self.app_settings.remove_template_link(download["id"])
+        self.app_settings.add_template_link(space_id, item_id, item.name, item.kind, UPLOAD, str(source))
+        self.app_settings.save()
+
     def delete_item(self, space_id: str, item_id: str) -> None:
         """Zruší položku (jen se označí – zip revizí na síti zůstávají). Kdokoliv s přístupem
         do prostoru (bez vlastního systému oprávnění, viz spm_config.json archivers)."""
@@ -563,8 +630,9 @@ class ShareManager:
             if db is None:
                 continue
             with db:
+                item = db.item(link["item_id"], include_deleted=False)
                 revision = db.latest_revision(link["item_id"])
-            if revision is None:
+            if item is None or revision is None:
                 continue
             try:
                 sha = source_hash(source, link["kind"])
@@ -572,7 +640,7 @@ class ShareManager:
                 continue
             if sha != revision.sha256:
                 found.append(PendingUpload(link["space_id"], space["name"], link["item_id"],
-                                           link["item_name"], link["kind"], str(source), sha))
+                                           item.name, link["kind"], str(source), sha))
         return found, missing
 
     def commit_revision(self, pending: PendingUpload, comment: str) -> int:

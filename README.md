@@ -83,11 +83,13 @@ Další chování:
 - **Sdílené šablony** – samostatné okno (nezávislé na záložkách): jednosměrné sdílení souboru
   nebo složky (nastavení, šablony…) jedním uživatelem ostatním. Sdílený prostor je síťová
   složka, která se nezobrazuje jako záložka; kdokoliv s přístupem do ní může zveřejnit novou
-  položku. Kdo ji zveřejnil (upload), při každém spuštění i ručně vidí, pokud se zdroj na disku
-  od poslední revize změnil, a může nahrát novou (s popisem). Kdo ji odebírá (download), dostane
-  upozornění na novější revizi (Aktualizovat / Připomenout později); místní cesta je soukromá
-  věc každého počítače, v síťové databázi prostoru (`.spm_sdilet/sdilet.db`) je jen kdo co má
-  jako odběr a jestli má aktuální revizi.
+  položku. Kdo ji zveřejnil (upload), při spuštění i při otevření okna vidí, pokud se zdroj na
+  disku od poslední revize změnil, a může nahrát novou (s popisem). Kdo ji odebírá (download),
+  dostane upozornění na novější revizi (Aktualizovat / Připomenout později); místní cesta je
+  soukromá věc každého počítače, v síťové databázi prostoru (`.spm_sdilet/sdilet.db`) je jen kdo
+  co má jako odběr a jestli má aktuální revizi. Položku lze upravit (název, popis, referenční
+  cesta pro nové odběratele, vlastní místní cesta) a přes „Zveřejňovat odtud…“ k ní nahrávat
+  revize i z jiného počítače (po potvrzení).
 
 ## Společné nastavení a statistika
 

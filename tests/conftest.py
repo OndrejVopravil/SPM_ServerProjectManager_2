@@ -35,6 +35,14 @@ def _name_dialog_via_get_text(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_app_dir(tmp_path, monkeypatch):
+    """Žádný test nesmí zapsat skutečný settings.json (ani skripty) ve složce aplikace."""
+    from spm import config
+    monkeypatch.setattr(config, "APP_DIR", tmp_path / "app")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_usage_network(monkeypatch):
     """Testy nikdy neposílají hlášení na skutečný server (spm.vopravil.cz)."""
     from spm import usage

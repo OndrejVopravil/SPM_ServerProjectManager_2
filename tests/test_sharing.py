@@ -167,3 +167,128 @@ def test_share_space_conflict_detection(tmp_path):
     sid = app.add_share_space("Šablony", str(ok_root))
     assert app.share_space_conflict(str(ok_root / "pod")) is not None          # uvnitř jiného prostoru
     assert app.share_space_conflict(str(ok_root), exclude_id=sid) is None      # sám sobě nevadí
+
+
+# --- úprava položky ------------------------------------------------------------------------
+
+def test_edit_item_text_is_visible_to_others(space, tmp_path):
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    alice_app, alice = manager(tmp_path, "alice")
+    item_id = alice.create_item(alice_app.add_share_space("Šablony", str(space)), source, FILE, "Stará", "")
+    bob_app, bob = manager(tmp_path, "bob")
+    bob_space = bob_app.add_share_space("Šablony", str(space))
+    bob.subscribe(bob_space, item_id, tmp_path / "bob" / "x.ini")
+
+    bob.edit_item(bob_space, item_id, "  Nová  ", "nový popis")       # kdokoliv s přístupem
+
+    (item,) = alice.list_items(alice_app.share_spaces[0]["id"])
+    assert item.name == "Nová" and item.description == "nový popis"
+    assert bob_app.template_link(bob_space, item_id, DOWNLOAD)["item_name"] == "Nová"
+    write(source, "v2")                                                 # zakladatel vidí nový název
+    (pending,), _ = alice.pending_uploads()
+    assert pending.item_name == "Nová"
+
+
+def test_edit_upload_source_path(space, tmp_path):
+    """Zveřejňovaná šablona se přesunula: nová cesta zdroje se jen zapíše; změna obsahu se
+    porovná s poslední revizí při další kontrole."""
+    old = tmp_path / "stary" / "sablona.ini"
+    write(old, "v1")
+    app, mgr = manager(tmp_path, "alice")
+    space_id = app.add_share_space("Šablony", str(space))
+    item_id = mgr.create_item(space_id, old, FILE, "Šablona", "")
+    new = tmp_path / "novy" / "sablona.ini"
+    write(new, "v1")
+
+    with pytest.raises(ShareError):                                     # neexistující zdroj
+        mgr.edit_item(space_id, item_id, "Šablona", "", tmp_path / "nikde.ini")
+    assert app.template_link(space_id, item_id, UPLOAD)["local_path"] == str(old)
+
+    mgr.edit_item(space_id, item_id, "Šablona", "", new)
+    assert app.template_link(space_id, item_id, UPLOAD)["local_path"] == str(new)
+    assert mgr.list_items(space_id)[0].source_hint == str(new)         # návrh pro nové odběratele
+    assert mgr.pending_uploads() == ([], [])                            # stejný obsah – nic k nahrání
+    write(new, "v2")
+    (pending,), _ = mgr.pending_uploads()
+    assert pending.source == str(new)
+
+
+def test_edit_download_target_downloads_to_new_path(space, tmp_path):
+    source = tmp_path / "zdroj"
+    write(source / "a.txt", "a")
+    alice_app, alice = manager(tmp_path, "alice")
+    item_id = alice.create_item(alice_app.add_share_space("Šablony", str(space)), source, FOLDER, "Sada", "")
+    bob_app, bob = manager(tmp_path, "bob")
+    bob_space = bob_app.add_share_space("Šablony", str(space))
+    old = tmp_path / "bob" / "stara"
+    bob.subscribe(bob_space, item_id, old)
+    new = tmp_path / "bob" / "nova"
+
+    bob.edit_item(bob_space, item_id, "Sada", "", new)
+
+    assert (new / "a.txt").read_text(encoding="utf-8") == "a"           # stažena aktuální revize
+    assert (old / "a.txt").is_file()                                    # stará kopie zůstává
+    assert bob_app.template_link(bob_space, item_id, DOWNLOAD)["local_path"] == str(new)
+
+
+def test_edit_deleted_item_fails(space, tmp_path):
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    app, mgr = manager(tmp_path, "alice")
+    space_id = app.add_share_space("Šablony", str(space))
+    item_id = mgr.create_item(space_id, source, FILE, "X", "")
+    mgr.delete_item(space_id, item_id)
+    with pytest.raises(ShareError):
+        mgr.edit_item(space_id, item_id, "Y", "")
+    with pytest.raises(ShareError):
+        mgr.edit_item(space_id, item_id, "   ", "")
+
+
+def test_edit_reference_path_without_own_role(space, tmp_path):
+    """Referenční cestu (návrh pro nové odběratele) lze změnit i bez vlastní role u položky."""
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    alice_app, alice = manager(tmp_path, "alice")
+    item_id = alice.create_item(alice_app.add_share_space("Šablony", str(space)), source, FILE, "X", "")
+    carol_app, carol = manager(tmp_path, "carol")
+    carol_space = carol_app.add_share_space("Šablony", str(space))
+
+    carol.edit_item(carol_space, item_id, "X", "", source_hint="  D:/Sablony/x.ini ")
+
+    assert carol.list_items(carol_space)[0].source_hint == "D:/Sablony/x.ini"
+    assert carol_app.template_links == []                               # žádná role nevznikla
+    carol.edit_item(carol_space, item_id, "X", "")                      # None = referenční beze změny
+    assert carol.list_items(carol_space)[0].source_hint == "D:/Sablony/x.ini"
+
+
+# --- zveřejňovat z tohoto počítače -----------------------------------------------------------
+
+def test_adopt_upload_on_other_computer(space, tmp_path):
+    """Zakladatel přišel o nastavení (nebo pracuje odjinud): připojí se k položce jako
+    zveřejňující; odběr na tomto počítači se tím ruší, změny zdroje se nabídnou k nahrání."""
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    alice_app, alice = manager(tmp_path, "alice")
+    item_id = alice.create_item(alice_app.add_share_space("Šablony", str(space)), source, FILE, "X", "")
+    bob_app, bob = manager(tmp_path, "bob")
+    bob_space = bob_app.add_share_space("Šablony", str(space))
+    bob.subscribe(bob_space, item_id, tmp_path / "bob" / "x.ini")
+    bob_source = tmp_path / "bob_zdroj.ini"
+    write(bob_source, "v1")
+
+    with pytest.raises(ShareError):                                     # neexistující zdroj
+        bob.adopt_upload(bob_space, item_id, tmp_path / "nikde.ini")
+    bob.adopt_upload(bob_space, item_id, bob_source)
+
+    assert bob_app.template_link(bob_space, item_id, DOWNLOAD) is None
+    assert bob_app.template_link(bob_space, item_id, UPLOAD)["local_path"] == str(bob_source)
+    roles = {s.user: s.role for s in bob.subscribers(bob_space, item_id)}
+    assert roles == {"alice": UPLOAD, "bob": UPLOAD}
+    assert bob.list_items(bob_space)[0].source_hint == str(bob_source)
+    assert bob.pending_uploads() == ([], [])                            # stejný obsah
+    write(bob_source, "v2")
+    (pending,), _ = bob.pending_uploads()
+    assert bob.commit_revision(pending, "od Boba") == 2
+    with pytest.raises(ShareError):                                     # podruhé nejde
+        bob.adopt_upload(bob_space, item_id, bob_source)

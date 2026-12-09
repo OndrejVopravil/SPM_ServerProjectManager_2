@@ -103,3 +103,92 @@ def test_subscribe_and_unsubscribe_through_dialog(setup, monkeypatch):
         assert dlg.btn_subscribe.isEnabled() is True
     finally:
         dlg.deleteLater()
+
+
+def test_edit_item_through_dialog(setup, monkeypatch):
+    from spm.gui.sharing_dialog import EditItemDialog, SharingDialog
+    from spm.sharing import UPLOAD
+    app, mgr, tmp_path = setup
+    source = tmp_path / "zdroj.ini"
+    write(source, "obsah")
+    space_id = app.add_share_space("Šablony", str(tmp_path / "sdileni"))
+    item_id = mgr.create_item(space_id, source, "file", "Nastaveni", "")
+    moved = tmp_path / "jinde" / "zdroj.ini"
+    write(moved, "obsah")
+
+    dlg = SharingDialog(mgr)
+    try:
+        assert dlg.btn_edit_item.isEnabled()
+        item = mgr.list_items(space_id)[0]
+        form = EditItemDialog(item, app.template_link(space_id, item_id, UPLOAD))
+        assert form.name.text() == "Nastaveni" and form.local_path() == str(source)  # předvyplněno
+        assert "nahrává" in form.findChildren(type(dlg.detail_title))[-1].text()
+        form.deleteLater()
+
+        monkeypatch.setattr(EditItemDialog, "exec", lambda self: 1)
+        monkeypatch.setattr(EditItemDialog, "values", lambda self: ("Nastavení CNC", "popis"))
+        monkeypatch.setattr(EditItemDialog, "local_path", lambda self: str(moved))
+        dlg.edit_item()
+        assert dlg.items.item(0).text() == "Nastavení CNC – moje (vydavatel)"
+        assert "popis" in dlg.detail_title.text()
+        assert app.template_link(space_id, item_id, UPLOAD)["local_path"] == str(moved)
+    finally:
+        dlg.deleteLater()
+
+
+def test_edit_dialog_fields_by_role(setup):
+    """Bez role: referenční cesta, bez místní; odběr: obojí; zveřejňování: jen zdroj."""
+    from spm.gui.sharing_dialog import EditItemDialog
+    from spm.sharing import DOWNLOAD, UPLOAD, ShareItem
+    item = ShareItem("i1", "X", "", "file", "alice", "PC", "", 1, "D:/Sablony/x.ini")
+    dialogs = []
+    try:
+        none = EditItemDialog(item, None)
+        dialogs.append(none)
+        assert none.source_hint() == "D:/Sablony/x.ini" and none.local_path() is None
+        down = EditItemDialog(item, {"role": DOWNLOAD, "local_path": "C:/moje/x.ini"})
+        dialogs.append(down)
+        assert down.source_hint() == "D:/Sablony/x.ini" and down.local_path() == "C:/moje/x.ini"
+        up = EditItemDialog(item, {"role": UPLOAD, "local_path": "C:/zdroj/x.ini"})
+        dialogs.append(up)
+        assert up.source_hint() is None and up.local_path() == "C:/zdroj/x.ini"
+    finally:
+        for d in dialogs:
+            d.deleteLater()
+
+
+def test_adopt_through_dialog_asks_for_confirmation(setup, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from spm.config import AppSettings, Settings
+    from spm.gui.sharing_dialog import SharingDialog
+    from spm.sharing import UPLOAD, ShareManager
+    app, mgr, tmp_path = setup
+    source = tmp_path / "zdroj.ini"
+    write(source, "obsah")
+    space = tmp_path / "sdileni"
+    item_id = mgr.create_item(app.add_share_space("Šablony", str(space)), source, "file", "Nastaveni", "")
+    bob_app = AppSettings.from_settings(Settings(local_root=str(tmp_path / "local_bob")), name="W")
+    bob_space = bob_app.add_share_space("Šablony", str(space))
+    bob_source = tmp_path / "bob" / "nastaveni.ini"
+    write(bob_source, "obsah")
+    dlg = SharingDialog(ShareManager(bob_app, user="bob", pc="PC-bob"))
+    try:
+        assert dlg.btn_adopt.isEnabled()
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(bob_source), ""))
+        shown = []
+        monkeypatch.setattr(QMessageBox, "exec", lambda self: shown.append(self.text()) or 0)
+        monkeypatch.setattr(QMessageBox, "clickedButton",
+                            lambda self: next(b for b in self.buttons() if b.text() == "Zrušit"))
+        dlg.adopt_item()                                                # zrušeno – nic se nestane
+        assert "Opravdu" in shown[0] and "alice" in shown[0]            # upozorní na dalšího vydavatele
+        assert bob_app.template_link(bob_space, item_id, UPLOAD) is None
+
+        monkeypatch.setattr(QMessageBox, "clickedButton",
+                            lambda self: next(b for b in self.buttons() if b.text() == "Zveřejňovat odtud"))
+        dlg.adopt_item()
+        assert bob_app.template_link(bob_space, item_id, UPLOAD)["local_path"] == str(bob_source)
+        assert dlg.items.item(0).text() == "Nastaveni – moje (vydavatel)"
+        assert not dlg.btn_adopt.isEnabled()
+    finally:
+        dlg.deleteLater()

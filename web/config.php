@@ -11,14 +11,21 @@ if (!defined('SPM_WEB')) {
 }
 
 // --- aktuální verze aplikace (odpověď na hlášení – upozornění na aktualizaci) ---
-const SPM_LATEST_VERSION = '0.1.32';
-const SPM_DOWNLOAD_URL = 'https://spm.vopravil.cz/download/SPM-0.1.32.zip';
-const SPM_RELEASE_NOTES = "Nová funkce Sdílené šablony: zveřejnění souboru nebo složky (např. šablony, vzorové "
-    . "sestavy) v síťovém prostoru, ostatní si je mohou odebírat a dostávat upozornění na novou revizi "
-    . "– nezávisle na záložkách projektů.\n"
-    . "Kopírovat cestu u souboru teď kopíruje jen cestu ke složce, ve které leží (bez názvu souboru).\n"
-    . "Nový adresní řádek nad stromem záložky Složka a Tento počítač: ukazuje cestu nakliknuté položky, "
-    . "po vložení cesty (např. zkopírované jinde) se strom rozbalí a přesune na ni.\n";
+const SPM_LATEST_VERSION = '0.1.33';
+const SPM_DOWNLOAD_URL = 'https://spm.vopravil.cz/download/SPM-0.1.33.zip';
+const SPM_RELEASE_NOTES = "Sdílené šablony: úprava existující položky (Upravit… nebo dvojklik) – název, popis, "
+    . "referenční cesta pro nové odběratele a vlastní cesta, odkud se nahrává / kam se stahuje.\n"
+    . "Sdílené šablony: Zveřejňovat odtud… – nahrávat revize existující položky z jiného počítače "
+    . "(např. po ztrátě nastavení), s potvrzením a upozorněním na další vydavatele.\n"
+    . "Sdílené šablony: změněné vlastní šablony a novější odebírané se nabízejí už při otevření okna, "
+    . "ne až po jeho zavření.\n"
+    . "Ve verzi 0.1.32: Nová funkce Sdílené šablony – zveřejnění souboru nebo složky (např. šablony, "
+    . "vzorové sestavy) v síťovém prostoru, ostatní si je mohou odebírat a dostávat upozornění na novou "
+    . "revizi – nezávisle na záložkách projektů.\n"
+    . "Ve verzi 0.1.32: Kopírovat cestu u souboru kopíruje jen cestu ke složce, ve které leží (bez názvu "
+    . "souboru).\n"
+    . "Ve verzi 0.1.32: Nový adresní řádek nad stromem záložky Složka a Tento počítač – ukazuje cestu "
+    . "nakliknuté položky, po vložení cesty (např. zkopírované jinde) se strom rozbalí a přesune na ni.\n";
 
 // --- data ---
 // Složka s databází (SQLite). Nejlépe mimo veřejnou složku webu; když to hosting neumožní,
