@@ -382,13 +382,18 @@ def test_existing_target_needs_replace(space, tmp_path):
     bob_app, bob, bob_space, item_id = _shared_item(space, tmp_path, FOLDER)
     target = tmp_path / "moje"
     write(target / "cizi.txt", "moje data")
-    with pytest.raises(TargetExistsError):
+    write(target / "a.txt", "můj a.txt")                                # stejný název jako v šabloně
+    with pytest.raises(TargetExistsError, match="a.txt"):
         bob.subscribe(bob_space, item_id, target)
-    assert (target / "cizi.txt").exists() and bob_app.template_link(bob_space, item_id, DOWNLOAD) is None
-    empty = tmp_path / "prazdna"
-    empty.mkdir()
-    bob.subscribe(bob_space, item_id, empty)                            # prázdná složka – bez dotazu
-    assert (empty / "a.txt").exists()
+    assert (target / "a.txt").read_text(encoding="utf-8") == "můj a.txt"
+    assert bob_app.template_link(bob_space, item_id, DOWNLOAD) is None
+    bob.subscribe(bob_space, item_id, target, replace=True)
+    assert (target / "a.txt").read_text(encoding="utf-8") == "šablona"
+    assert (target / "cizi.txt").read_text(encoding="utf-8") == "moje data"   # sloučení
+    other = tmp_path / "jina"
+    write(other / "cizi.txt", "moje data")
+    bob.edit_item(bob_space, item_id, "X", "", other)                   # bez shody názvů – bez dotazu
+    assert (other / "a.txt").exists() and (other / "cizi.txt").exists()
 
 
 def test_protected_folders_are_refused_by_check():
@@ -409,3 +414,152 @@ def test_protected_folder_is_kept_on_subscribe(space, tmp_path, monkeypatch):
     with pytest.raises(ShareError, match="nelze stahovat"):
         bob.subscribe(bob_space, item_id, fake_desktop, replace=True)
     assert (fake_desktop / "dulezity.docx").exists()
+
+
+# --- filtr přípon a slučování složky ----------------------------------------------------------
+
+def _folder_with(tmp_path, files: dict[str, str]) -> Path:
+    root = tmp_path / "zdroj"
+    for rel, text in files.items():
+        write(root / rel, text)
+    return root
+
+
+def test_parse_extensions_and_filter():
+    from spm.sharing import FILTER_EXCLUDE, FILTER_INCLUDE, file_selected, normalize_filter, parse_extensions
+    assert parse_extensions("*.PDF; .ini, txt  pdf") == ["pdf", "ini", "txt"]
+    with pytest.raises(ShareError):
+        parse_extensions("Vykresy/*.pdf")
+    with pytest.raises(ShareError):
+        normalize_filter(FOLDER, FILTER_INCLUDE, " ; ")                 # režim bez přípon
+    assert normalize_filter(FILE, FILTER_INCLUDE, "pdf") == ("all", "")  # u souboru filtr není
+    assert file_selected("Vykres.PDF", FILTER_INCLUDE, ["pdf"])
+    assert not file_selected("a.ini", FILTER_INCLUDE, ["pdf"])
+    assert not file_selected("a.pdf", FILTER_EXCLUDE, ["pdf"])
+    assert not file_selected("desktop.ini", FILTER_INCLUDE, ["ini"])    # systémové nikdy
+    assert not file_selected("~$Sestava.docx", "all", [])
+
+
+def test_include_filter_packs_only_matching_and_ignores_other_changes(space, tmp_path):
+    from spm.sharing import FILTER_INCLUDE
+    source = _folder_with(tmp_path, {"a.pdf": "1", "sub/b.ini": "2", "c.txt": "3", "desktop.ini": "x"})
+    alice_app, alice = manager(tmp_path, "alice")
+    space_id = alice_app.add_share_space("Šablony", str(space))
+    item_id = alice.create_item(space_id, source, FOLDER, "X", "", FILTER_INCLUDE, "pdf; *.ini")
+    item = alice.list_items(space_id)[0]
+    assert (item.filter_mode, item.filter_exts, item.filter_label) == ("include", "pdf;ini", "jen *.pdf; *.ini")
+
+    bob_app, bob = manager(tmp_path, "bob")
+    bob_space = bob_app.add_share_space("Šablony", str(space))
+    target = tmp_path / "bob" / "sablona"
+    bob.subscribe(bob_space, item_id, target)
+    assert sorted(p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()) \
+        == ["a.pdf", "sub/b.ini"]
+
+    write(source / "c.txt", "změna mimo filtr")                         # nesdílený soubor
+    assert alice.pending_uploads() == ([], [])
+    write(source / "a.pdf", "změna")
+    (pending,), _ = alice.pending_uploads()
+    assert alice.commit_revision(pending, "") == 2
+
+
+def test_exclude_filter_and_empty_selection_refused(space, tmp_path):
+    from spm.sharing import FILTER_EXCLUDE, FILTER_INCLUDE
+    source = _folder_with(tmp_path, {"a.pdf": "1", "b.ini": "2"})
+    app, mgr = manager(tmp_path, "alice")
+    space_id = app.add_share_space("Šablony", str(space))
+    with pytest.raises(ShareError, match="žádné soubory"):
+        mgr.create_item(space_id, source, FOLDER, "X", "", FILTER_INCLUDE, "docx")
+    item_id = mgr.create_item(space_id, source, FOLDER, "X", "", FILTER_EXCLUDE, "ini")
+    bob_app, bob = manager(tmp_path, "bob")
+    target = tmp_path / "bob" / "s"
+    bob.subscribe(bob_app.add_share_space("Šablony", str(space)), item_id, target)
+    assert [p.name for p in target.iterdir()] == ["a.pdf"]
+
+
+def test_update_merges_keeps_own_files_and_removes_dropped(space, tmp_path):
+    """Aktualizace složky: přepíše jen soubory šablony, smaže ty, co ze šablony zmizely,
+    vlastní soubory odběratele (i vyloučené filtrem) nechá."""
+    source = _folder_with(tmp_path, {"a.txt": "a1", "sub/b.txt": "b1", "c.txt": "c1"})
+    alice_app, alice = manager(tmp_path, "alice")
+    space_id = alice_app.add_share_space("Šablony", str(space))
+    item_id = alice.create_item(space_id, source, FOLDER, "X", "")
+    bob_app, bob = manager(tmp_path, "bob")
+    bob_space = bob_app.add_share_space("Šablony", str(space))
+    target = tmp_path / "bob" / "s"
+    bob.subscribe(bob_space, item_id, target)
+    write(target / "moje.ini", "moje nastavení")
+
+    write(source / "a.txt", "a2")
+    (source / "sub" / "b.txt").unlink()
+    (source / "sub").rmdir()
+    (pending,), _ = alice.pending_uploads()
+    alice.commit_revision(pending, "")
+    (download,) = bob.pending_downloads()
+    bob.apply_download(download)
+
+    assert (target / "a.txt").read_text(encoding="utf-8") == "a2"
+    assert not (target / "sub").exists()                                # zmizelo ze šablony + prázdná složka
+    assert (target / "c.txt").read_text(encoding="utf-8") == "c1"
+    assert (target / "moje.ini").read_text(encoding="utf-8") == "moje nastavení"
+    assert not list(target.parent.glob(".*spm_sdilet_tmp"))             # bez zbytků
+
+
+def test_filter_change_removes_no_longer_shared_files_at_subscriber(space, tmp_path):
+    from spm.sharing import FILTER_INCLUDE
+    source = _folder_with(tmp_path, {"a.pdf": "1", "b.ini": "2"})
+    alice_app, alice = manager(tmp_path, "alice")
+    space_id = alice_app.add_share_space("Šablony", str(space))
+    item_id = alice.create_item(space_id, source, FOLDER, "X", "", FILTER_INCLUDE, "pdf")
+    bob_app, bob = manager(tmp_path, "bob")
+    target = tmp_path / "bob" / "s"
+    bob.subscribe(bob_app.add_share_space("Šablony", str(space)), item_id, target)
+    alice.edit_item(space_id, item_id, "X", "", filter_mode=FILTER_INCLUDE, filter_exts="ini")
+    (pending,), _ = alice.pending_uploads()                             # filtr změnil obsah
+    alice.commit_revision(pending, "jen ini")
+    (download,) = bob.pending_downloads()
+    bob.apply_download(download)
+    assert [p.name for p in target.iterdir()] == ["b.ini"]
+
+
+def test_update_with_locked_file_changes_nothing(space, tmp_path, monkeypatch):
+    from spm import sharing
+    source = _folder_with(tmp_path, {"a.txt": "a1", "b.txt": "b1"})
+    alice_app, alice = manager(tmp_path, "alice")
+    space_id = alice_app.add_share_space("Šablony", str(space))
+    item_id = alice.create_item(space_id, source, FOLDER, "X", "")
+    bob_app, bob = manager(tmp_path, "bob")
+    target = tmp_path / "bob" / "s"
+    bob.subscribe(bob_app.add_share_space("Šablony", str(space)), item_id, target)
+    write(source / "a.txt", "a2")
+    write(source / "b.txt", "b2")
+    (pending,), _ = alice.pending_uploads()
+    alice.commit_revision(pending, "")
+    monkeypatch.setattr(sharing, "is_open_elsewhere", lambda p: p.name == "b.txt")
+    (download,) = bob.pending_downloads()
+    with pytest.raises(ShareError, match="otevřené"):
+        bob.apply_download(download)
+    assert (target / "a.txt").read_text(encoding="utf-8") == "a1"       # nic napůl
+    assert len(bob.pending_downloads()) == 1                            # zkusí se znovu
+
+
+def test_database_version_1_is_migrated(space, tmp_path):
+    import sqlite3
+
+    from spm.sharing import SCHEMA_VERSION, ShareDB, db_path
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    app, mgr = manager(tmp_path, "alice")
+    space_id = app.add_share_space("Šablony", str(space))
+    mgr.create_item(space_id, source, FILE, "X", "")
+    conn = sqlite3.connect(str(db_path(space)))                          # vyrobit databázi verze 1
+    with conn:
+        conn.execute("ALTER TABLE items DROP COLUMN filter_mode")
+        conn.execute("ALTER TABLE items DROP COLUMN filter_exts")
+        conn.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+    conn.close()
+    (item,) = mgr.list_items(space_id)
+    assert item.filter_mode == "all" and item.filter_exts == ""
+    with ShareDB.for_space(space) as db:
+        assert db.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] \
+            == str(SCHEMA_VERSION)

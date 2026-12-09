@@ -89,7 +89,12 @@ Další chování:
   soukromá věc každého počítače, v síťové databázi prostoru (`.spm_sdilet/sdilet.db`) je jen kdo
   co má jako odběr a jestli má aktuální revizi. Položku lze upravit (název, popis, referenční
   cesta pro nové odběratele, vlastní místní cesta) a přes „Zveřejňovat odtud…“ k ní nahrávat
-  revize i z jiného počítače (po potvrzení).
+  revize i z jiného počítače (po potvrzení). U složky lze zvolit, které soubory se sdílejí:
+  všechny, všechny kromě vybraných přípon, nebo jen vybrané přípony (např. `pdf; ini`);
+  systémové soubory (desktop.ini, Thumbs.db, `~$…`, `*.tmp`) se nesdílejí nikdy. Do cílové
+  složky odběratele se revize slučuje – přepíší se jen soubory šablony, odstraní (do Koše)
+  jen ty, které ze šablony od předchozí stažené revize zmizely, ostatní soubory zůstanou.
+  Databáze prostoru je od verze 0.1.35 ve verzi 2 (starší SPM prostor přeskočí).
 
 ## Společné nastavení a statistika
 

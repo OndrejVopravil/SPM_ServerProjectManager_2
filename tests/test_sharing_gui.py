@@ -227,3 +227,79 @@ def test_subscribe_dialog_appends_file_name_to_folder(setup, monkeypatch):
         assert dlg.result() == dlg.DialogCode.Accepted
     finally:
         dlg.deleteLater()
+
+
+def test_new_folder_dialog_filter_preview_and_validation(setup, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from spm.gui.sharing_dialog import NewItemDialog
+    from spm.sharing import FILTER_ALL, FILTER_INCLUDE
+    _app, _mgr, tmp_path = setup
+    source = tmp_path / "slozka"
+    for name in ("a.pdf", "b.pdf", "c.ini", "d.txt", "desktop.ini"):
+        write(source / name, "x")
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warnings.append(a[2]))
+    dlg = NewItemDialog("Přidat složku", kind="folder", source=source)
+    try:
+        dlg.name.setText("X")
+        assert dlg.filter_values() == (FILTER_ALL, "") and not dlg.filter_exts.isEnabled()
+        assert "4 z 5" in dlg.filter_preview.text()                     # desktop.ini se nesdílí
+        dlg.filter_mode.setCurrentIndex(dlg.filter_mode.findData(FILTER_INCLUDE))
+        dlg.filter_exts.setText("pdf")
+        assert "2 z 5" in dlg.filter_preview.text()
+        dlg.filter_exts.setText("docx")
+        dlg._accept()
+        assert warnings and "žádný soubor" in warnings[-1]
+        dlg.filter_exts.setText("Vykresy/*.pdf")
+        dlg._accept()
+        assert "Neplatná přípona" in warnings[-1]
+        dlg.filter_exts.setText("*.pdf; ini")
+        dlg._accept()
+        assert dlg.result() == dlg.DialogCode.Accepted
+        assert dlg.filter_values() == (FILTER_INCLUDE, "*.pdf; ini")
+    finally:
+        dlg.deleteLater()
+
+
+def test_file_dialog_has_no_filter(setup):
+    from spm.gui.sharing_dialog import NewItemDialog
+    dlg = NewItemDialog("Přidat soubor", kind="file")
+    try:
+        assert dlg.filter_mode is None and dlg.filter_values() == ("all", "")
+    finally:
+        dlg.deleteLater()
+
+
+def test_filter_change_through_dialog_asks_first(setup, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from spm.gui.sharing_dialog import EditItemDialog, SharingDialog
+    from spm.sharing import FILTER_INCLUDE
+    app, mgr, tmp_path = setup
+    source = tmp_path / "slozka"
+    write(source / "a.pdf", "x")
+    write(source / "b.ini", "x")
+    space_id = app.add_share_space("Šablony", str(tmp_path / "sdileni"))
+    mgr.create_item(space_id, source, "folder", "Vykresy", "")
+    dlg = SharingDialog(mgr)
+    try:
+        assert "Soubory: všechny" in dlg.detail_title.text()
+        monkeypatch.setattr(EditItemDialog, "exec", lambda self: 1)
+        monkeypatch.setattr(EditItemDialog, "filter_values", lambda self: (FILTER_INCLUDE, "pdf"))
+        asked = []
+        answer = [QMessageBox.StandardButton.No]
+        monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or answer[0])
+        dlg.edit_item()                                                 # Ne – filtr beze změny
+        assert asked and "jen *.pdf" in asked[0]
+        assert mgr.list_items(space_id)[0].filter_mode == "all"
+        answer[0] = QMessageBox.StandardButton.Yes
+        dlg.edit_item()
+        item = mgr.list_items(space_id)[0]
+        assert (item.filter_mode, item.filter_exts) == (FILTER_INCLUDE, "pdf")
+        assert "Soubory: jen *.pdf" in dlg.detail_title.text()
+        asked.clear()
+        dlg.edit_item()                                                 # stejný filtr – bez dotazu
+        assert asked == []
+    finally:
+        dlg.deleteLater()

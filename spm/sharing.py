@@ -16,12 +16,19 @@ vidět, kdo má šablonu aktuální a kdo ne (subscriptions.synced_revision).
 
 Místní cesta (kam se u mě soubor stahuje, nebo odkud se nahrává) je soukromá věc tohoto
 počítače – v databázi na síti není, žije jen v místním nastavení (Settings.app.template_links).
+
+Složka může mít filtr přípon (items.filter_mode / filter_exts): všechny soubory, všechny kromě
+vybraných přípon, nebo jen vybrané přípony. Filtr platí pro hash (kontrola změn) i balení
+revize. U odběratele se revize složky do cílové složky SLUČUJE (_merge_folder): přepíší se jen
+soubory šablony, smažou (do Koše) jen ty, které byly v předchozí stažené revizi a v nové už
+nejsou; ostatní soubory odběratele ve složce zůstanou.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -34,14 +41,18 @@ from typing import Iterator
 from . import recycle
 from .identity import current_full_name, current_pc, current_user
 from .lock import LockError, WriteLock, now_iso
-from .scanner import ScanError, file_hash, list_files, scan, to_rel
-from .zip_ops import ZipError, extract_zip, make_zip
+from .scanner import ScanError, file_hash, is_ignored, is_open_elsewhere, list_files, to_abs, to_rel
+from .zip_ops import ZipError, extract_zip, make_zip, zip_file_names
 
 SHARE_DIR = ".spm_sdilet"
 DB_NAME = "sdilet.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 FILE, FOLDER = "file", "folder"
 UPLOAD, DOWNLOAD = "upload", "download"
+# filtr souborů složky: všechny / všechny kromě přípon / jen přípony
+FILTER_ALL, FILTER_EXCLUDE, FILTER_INCLUDE = "all", "exclude", "include"
+# systémové a dočasné soubory se nesdílejí nikdy (desktop.ini by jinak přepisoval vzhled složky)
+ALWAYS_SKIP = ("desktop.ini", "thumbs.db", "~$*", "*.tmp")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -62,7 +73,9 @@ CREATE TABLE IF NOT EXISTS items (
     -- místní cesta zakladatele v okamžiku založení – jen informativní návrh výchozí cesty při
     -- odběru (jinde se místní cesty neukládají, viz docstring modulu); u jiného PC nemusí dávat
     -- smysl (jiné písmeno disku), proto se dál neaktualizuje
-    source_hint      TEXT NOT NULL DEFAULT ''
+    source_hint      TEXT NOT NULL DEFAULT '',
+    filter_mode      TEXT NOT NULL DEFAULT 'all',  -- FILTER_* (jen u složky)
+    filter_exts      TEXT NOT NULL DEFAULT ''      -- přípony bez tečky oddělené „;“ (pdf;ini)
 );
 
 CREATE TABLE IF NOT EXISTS revisions (
@@ -114,21 +127,93 @@ def items_dir(space_root: Path, item_id: str) -> Path:
 
 # --- hash celé položky (soubor, nebo celý obsah složky) -------------------------------------
 
-def file_tree_hash(root: Path) -> str:
-    """Jeden hash obsahu celé složky (citlivý na obsah i názvy/cesty souborů uvnitř) – podle
-    něj se pozná, že se položka od poslední revize nějak změnila."""
-    infos = scan(root)
+def parse_extensions(text: str) -> list[str]:
+    """„*.pdf; .ini, txt“ -> ['pdf', 'ini', 'txt'] (malá písmena, bez tečky, bez duplicit)."""
+    result: list[str] = []
+    for part in re.split(r"[;,\s]+", text.strip()):
+        if not part:
+            continue
+        ext = part.lower()
+        if ext.startswith("*."):
+            ext = ext[2:]
+        elif ext.startswith("."):
+            ext = ext[1:]
+        if not re.fullmatch(r"[\w\-+~]+(\.[\w\-+~]+)*", ext):
+            raise ShareError(f"Neplatná přípona „{part}“ – zadávejte jen přípony, např.: pdf; ini")
+        if ext not in result:
+            result.append(ext)
+    return result
+
+
+def split_exts(stored: str) -> list[str]:
+    """Přípony uložené v databázi („pdf;ini“) jako seznam."""
+    return [e for e in stored.split(";") if e]
+
+
+def format_exts(exts) -> str:
+    return "; ".join(f"*.{e}" for e in exts)
+
+
+def filter_label(mode: str, stored_exts: str) -> str:
+    exts = format_exts(split_exts(stored_exts))
+    if mode == FILTER_EXCLUDE:
+        return f"všechny kromě {exts}"
+    if mode == FILTER_INCLUDE:
+        return f"jen {exts}"
+    return "všechny"
+
+
+def normalize_filter(kind: str, mode: str, exts_text: str) -> tuple[str, str]:
+    """Kontrola a uložitelný tvar filtru (režim, „pdf;ini“). U souboru filtr nedává smysl."""
+    if kind == FILE or mode == FILTER_ALL:
+        return FILTER_ALL, ""
+    if mode not in (FILTER_EXCLUDE, FILTER_INCLUDE):
+        raise ShareError(f"Neznámý režim filtru: {mode}")
+    exts = parse_extensions(exts_text)
+    if not exts:
+        raise ShareError("Zadejte alespoň jednu příponu (např. pdf; ini).")
+    return mode, ";".join(exts)
+
+
+def file_selected(name: str, mode: str, exts) -> bool:
+    """Patří soubor (podle názvu) do sdílené složky při daném filtru?"""
+    if is_ignored(name, ALWAYS_SKIP):
+        return False
+    if mode == FILTER_ALL:
+        return True
+    lname = name.lower()
+    match = any(lname.endswith("." + e) for e in exts)
+    return match if mode == FILTER_INCLUDE else not match
+
+
+def select_files(root: Path, mode: str = FILTER_ALL, exts=()) -> list[Path]:
+    """Soubory složky, které se sdílejí (filtr přípon + vždy vynechané systémové soubory)."""
+    exts = list(exts)
+    return [p for p in list_files(root) if file_selected(p.name, mode, exts)]
+
+
+def _tree_hash(root: Path, files: list[Path]) -> str:
     h = hashlib.sha256()
-    for path in sorted(infos):
-        info = infos[path]
-        h.update(f"{path}:{info.sha256}:{info.size}\n".encode("utf-8"))
+    for rel, full in sorted((to_rel(root, f), f) for f in files):
+        try:
+            sha = file_hash(full)
+        except PermissionError:
+            raise ScanError(
+                f"Soubor nelze přečíst – je pravděpodobně otevřen v jiné aplikaci:\n{full}") from None
+        h.update(f"{rel}:{sha}:{full.stat().st_size}\n".encode("utf-8"))
     return h.hexdigest()
 
 
-def source_hash(source: Path, kind: str) -> str:
+def file_tree_hash(root: Path, mode: str = FILTER_ALL, exts=()) -> str:
+    """Jeden hash obsahu složky (citlivý na obsah i názvy/cesty souborů uvnitř, jen soubory
+    podle filtru) – podle něj se pozná, že se položka od poslední revize nějak změnila."""
+    return _tree_hash(root, select_files(root, mode, exts))
+
+
+def source_hash(source: Path, kind: str, mode: str = FILTER_ALL, exts=()) -> str:
     if kind == FILE:
         return file_hash(source)
-    return file_tree_hash(source)
+    return file_tree_hash(source, mode, exts)
 
 
 # --- datové třídy ----------------------------------------------------------------------------
@@ -144,6 +229,12 @@ class ShareItem:
     created_at: str
     current_revision: int
     source_hint: str = ""        # cesta zakladatele při založení – jen návrh výchozí cesty odběru
+    filter_mode: str = FILTER_ALL  # jen u složky: FILTER_ALL / FILTER_EXCLUDE / FILTER_INCLUDE
+    filter_exts: str = ""          # přípony oddělené „;“ (viz split_exts)
+
+    @property
+    def filter_label(self) -> str:
+        return filter_label(self.filter_mode, self.filter_exts)
 
 
 @dataclass(frozen=True)
@@ -180,7 +271,7 @@ class Subscription:
 def _item(row: sqlite3.Row) -> ShareItem:
     return ShareItem(row["item_id"], row["name"], row["description"], row["kind"],
                      row["created_by"], row["created_pc"], row["created_at"], row["current_revision"],
-                     row["source_hint"])
+                     row["source_hint"], row["filter_mode"], row["filter_exts"])
 
 
 def _revision(row: sqlite3.Row) -> Revision:
@@ -219,11 +310,25 @@ class ShareDB:
             row = self.conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
         except sqlite3.OperationalError:
             return  # nová (prázdná) databáze
+        if row and row[0] == "1":
+            self._migrate_from_1()
+            return
         if row and row[0] != str(SCHEMA_VERSION):
             self.conn.close()
             raise DbVersionError(
                 f"Databáze sdíleného prostoru je z jiné verze aplikace (verze {row[0]}, "
                 f"potřebná {SCHEMA_VERSION}):\n{self.path}")
+
+    def _migrate_from_1(self) -> None:
+        """Verze 1 -> 2: filtr přípon u položek. Starší SPM pak prostor přeskočí (jiná verze) –
+        musí, jinak by filtrovanou revizi rozbalil postaru (náhradou celé složky)."""
+        with self.conn:
+            columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(items)")}
+            if "filter_mode" not in columns:
+                self.conn.execute("ALTER TABLE items ADD COLUMN filter_mode TEXT NOT NULL DEFAULT 'all'")
+            if "filter_exts" not in columns:
+                self.conn.execute("ALTER TABLE items ADD COLUMN filter_exts TEXT NOT NULL DEFAULT ''")
+            self.conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),))
 
     @classmethod
     def for_space(cls, space_root: Path, create: bool = False) -> "ShareDB":
@@ -254,13 +359,17 @@ class ShareDB:
         return _item(row)
 
     def add_item(self, name: str, description: str, kind: str, user: str, pc: str,
-                source_hint: str = "") -> str:
+                source_hint: str = "", filter_mode: str = FILTER_ALL, filter_exts: str = "") -> str:
         item_id = uuid.uuid4().hex[:12]
         self.conn.execute(
             "INSERT INTO items(item_id, name, description, kind, created_by, created_pc, created_at, "
-            "current_revision, source_hint) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
-            (item_id, name, description, kind, user, pc, now_iso(), source_hint))
+            "current_revision, source_hint, filter_mode, filter_exts) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+            (item_id, name, description, kind, user, pc, now_iso(), source_hint, filter_mode, filter_exts))
         return item_id
+
+    def set_item_filter(self, item_id: str, filter_mode: str, filter_exts: str) -> None:
+        self.conn.execute("UPDATE items SET filter_mode = ?, filter_exts = ? WHERE item_id = ?",
+                          (filter_mode, filter_exts, item_id))
 
     def set_item_text(self, item_id: str, name: str, description: str) -> None:
         self.conn.execute("UPDATE items SET name = ?, description = ? WHERE item_id = ?",
@@ -278,6 +387,11 @@ class ShareDB:
         rows = self.conn.execute("SELECT * FROM revisions WHERE item_id = ? ORDER BY number DESC",
                                  (item_id,))
         return [_revision(r) for r in rows]
+
+    def revision(self, item_id: str, number: int) -> Revision | None:
+        row = self.conn.execute("SELECT * FROM revisions WHERE item_id = ? AND number = ?",
+                                (item_id, number)).fetchone()
+        return _revision(row) if row else None
 
     def latest_revision(self, item_id: str) -> Revision | None:
         row = self.conn.execute("SELECT * FROM revisions WHERE item_id = ? ORDER BY number DESC LIMIT 1",
@@ -336,19 +450,29 @@ def _zip_members(source: Path, kind: str) -> list[tuple[Path, str]]:
     return [(source / rel, rel) for rel in (to_rel(source, p) for p in list_files(source))]
 
 
-def pack_revision(source: Path, kind: str, dest_zip: Path) -> tuple[str, int]:
-    """Zabalí aktuální obsah source (soubor nebo složku) do dest_zip. Vrací (sha256, velikost
-    zipu) – sha256 je z OBSAHU (source_hash), ne ze souboru zipu, aby šel porovnat přímo
-    s příští kontrolou disku."""
-    sha = source_hash(source, kind)
-    members = _zip_members(source, kind)
+def pack_revision(source: Path, kind: str, dest_zip: Path, mode: str = FILTER_ALL,
+                  exts=()) -> tuple[str, int]:
+    """Zabalí aktuální obsah source (soubor nebo složku – jen soubory podle filtru) do dest_zip.
+    Vrací (sha256, velikost zipu) – sha256 je z OBSAHU (source_hash), ne ze souboru zipu, aby
+    šel porovnat přímo s příští kontrolou disku."""
+    if kind == FILE:
+        sha = file_hash(source)
+        members = _zip_members(source, kind)
+    else:
+        files = select_files(source, mode, exts)
+        if not files:
+            raise ShareError(f"Ve složce nejsou žádné soubory ke sdílení (filtr: "
+                             f"{filter_label(mode, ';'.join(exts))}): {source}")
+        sha = _tree_hash(source, files)
+        members = [(f, to_rel(source, f)) for f in files]
     make_zip(members, dest_zip)
     return sha, dest_zip.stat().st_size
 
 
-def unpack_revision(zip_path: Path, target: Path, kind: str) -> None:
-    """Rozbalí revizi na target (soubor nebo složka). Předchozí obsah jde do Koše – ne přepsání
-    napřímo, ne trvalé smazání."""
+def unpack_revision(zip_path: Path, target: Path, kind: str, previous_zip: Path | None = None) -> None:
+    """Rozbalí revizi na target. Soubor se nahradí (předchozí do Koše); do složky se revize
+    sloučí (viz _merge_folder) – previous_zip je zip předchozí stažené revize (podle něj se
+    pozná, co ze šablony mezitím zmizelo), None = nic nemazat."""
     if kind == FILE:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp_dir = target.parent / f".{target.name}.spm_sdilet_tmp"
@@ -363,14 +487,59 @@ def unpack_revision(zip_path: Path, target: Path, kind: str) -> None:
         os.replace(extracted, target)
         recycle.to_recycle_bin([tmp_dir])
     else:
-        tmp_dir = target.parent / f".{target.name}.spm_sdilet_tmp"
-        if tmp_dir.exists():
-            recycle.to_recycle_bin([tmp_dir])
+        _merge_folder(zip_path, target, previous_zip)
+
+
+def _merge_folder(zip_path: Path, target: Path, previous_zip: Path | None) -> None:
+    """Sloučí revizi složky do target: soubory šablony se nahradí (jen změněné; původní verze do
+    Koše), soubory, které byly v předchozí stažené revizi a v nové už nejsou, jdou do Koše.
+    Ostatní soubory ve složce (vlastní soubory odběratele, vyloučené filtrem) zůstanou. Zamčené
+    soubory se zjistí předem – pak se nezmění nic."""
+    target.mkdir(parents=True, exist_ok=True)
+    tmp_dir = target.parent / f".{target.name}.spm_sdilet_tmp"
+    if tmp_dir.exists():
+        recycle.to_recycle_bin([tmp_dir])
+    try:
         extract_zip(zip_path, tmp_dir)
-        if target.exists():
-            recycle.to_recycle_bin([target])
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(tmp_dir, target)
+        new = {to_rel(tmp_dir, f): f for f in tmp_dir.rglob("*") if f.is_file()}
+        new_keys = {rel.lower() for rel in new}
+        old = zip_file_names(previous_zip) if previous_zip is not None and previous_zip.is_file() else []
+        removed = [to_abs(target, rel) for rel in old
+                   if rel.lower() not in new_keys and to_abs(target, rel).is_file()]
+        changed, conflicts = [], []
+        for rel, src in new.items():
+            dst = to_abs(target, rel)
+            if dst.is_dir():
+                conflicts.append(rel)
+            elif not dst.exists():
+                changed.append(rel)
+            elif dst.stat().st_size != src.stat().st_size or file_hash(dst) != file_hash(src):
+                changed.append(rel)
+        if conflicts:
+            raise ShareError("V cílové složce je místo souboru šablony složka se stejným názvem:\n"
+                             + "\n".join(conflicts[:15]))
+        replaced = [to_abs(target, rel) for rel in changed if to_abs(target, rel).exists()]
+        locked = [str(f) for f in replaced + removed if is_open_elsewhere(f)]
+        if locked:
+            raise ShareError("Tyto soubory má otevřené jiná aplikace – zavřete je a aktualizujte znovu:\n"
+                             + "\n".join(locked[:15]))
+        if replaced or removed:
+            recycle.to_recycle_bin(replaced + removed)
+        for rel in changed:
+            dst = to_abs(target, rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(new[rel], dst)
+        for f in removed:  # složky, které tím zůstaly prázdné
+            parent = f.parent
+            while parent != target and target in parent.parents:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+    finally:
+        # zbytek jsou jen kopie nezměněných souborů rozbalené z revize – smazat napřímo
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _protected_dirs() -> set[str]:
@@ -395,10 +564,11 @@ def _protected_dirs() -> set[str]:
     return {_same_path_key(d) for d in dirs}
 
 
-def check_download_target(target: Path, kind: str, replace: bool = False) -> None:
+def check_download_target(target: Path, kind: str, replace: bool = False, members=()) -> None:
     """Pojistka před prvním stažením odebírané šablony na target (při změně cesty také).
-    Stažení nahrazuje cíl celý – soubor souborem, složku složkou – takže cesta musí vést
-    přímo na soubor (včetně názvu), resp. na vlastní složku šablony."""
+    Soubor se nahrazuje celý, takže cesta musí vést přímo na soubor (včetně názvu); do složky
+    se revize slučuje – dotaz (TargetExistsError) jen když v ní už jsou soubory se stejným
+    názvem jako v šabloně (members = relativní cesty souborů revize)."""
     target = Path(target)
     if not target.is_absolute():
         raise ShareError(f"Zadejte úplnou cestu (včetně disku): {target}")
@@ -416,8 +586,12 @@ def check_download_target(target: Path, kind: str, replace: bool = False) -> Non
         return
     if kind == FILE:
         raise TargetExistsError(f"Soubor „{target}“ už existuje.")
-    if any(target.iterdir()):
-        raise TargetExistsError(f"Složka „{target}“ už existuje a není prázdná.")
+    clash = [rel for rel in members if to_abs(target, rel).is_file()]
+    if clash:
+        raise TargetExistsError(
+            f"Ve složce „{target}“ už jsou soubory se stejným názvem jako v šabloně ({len(clash)}, "
+            f"např. {', '.join(clash[:3])}) – nahradí je verze ze šablony. Ostatní soubory ve "
+            "složce zůstanou.")
 
 
 def _same_path_key(path) -> str:
@@ -437,6 +611,8 @@ class PendingUpload:
     kind: str
     source: str          # místní cesta ke zdroji (soubor / složka)
     sha256: str          # hash aktuálního obsahu zdroje
+    filter_mode: str = FILTER_ALL
+    filter_exts: str = ""
 
 
 @dataclass(frozen=True)
@@ -527,7 +703,8 @@ class ShareManager:
         with db:
             return db.subscriptions(item_id)
 
-    def create_item(self, space_id: str, source: Path, kind: str, name: str, description: str) -> str:
+    def create_item(self, space_id: str, source: Path, kind: str, name: str, description: str,
+                    filter_mode: str = FILTER_ALL, filter_exts: str = "") -> str:
         """Nová položka – zabalí aktuální obsah jako revizi 1 a zaregistruje mě jako vlastníka
         (odběr s rolí upload). Lze ji založit kdokoliv s přístupem do síťové složky prostoru."""
         source = Path(source)
@@ -538,15 +715,17 @@ class ShareManager:
         name = name.strip()
         if not name:
             raise ShareError("Zadejte název šablony.")
+        filter_mode, filter_exts = normalize_filter(kind, filter_mode, filter_exts)
         space_root = self.space_root(space_id)
         with tempfile.TemporaryDirectory(prefix="spm_sdilet_") as tmp:
             tmp_zip = Path(tmp) / "rev.zip"
             try:
-                sha, size = pack_revision(source, kind, tmp_zip)
+                sha, size = pack_revision(source, kind, tmp_zip, filter_mode, split_exts(filter_exts))
             except (ScanError, ZipError, OSError) as e:
                 raise ShareError(f"Šablonu se nepodařilo zabalit: {e}") from None
             with self._write(space_root, create=True) as db:
-                item_id = db.add_item(name, description.strip(), kind, self.user, self.pc, str(source))
+                item_id = db.add_item(name, description.strip(), kind, self.user, self.pc, str(source),
+                                      filter_mode, filter_exts)
                 zip_name = "rev_0001.zip"
                 dest = items_dir(space_root, item_id) / zip_name
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -559,7 +738,7 @@ class ShareManager:
 
     def edit_item(self, space_id: str, item_id: str, name: str, description: str,
                   local_path: Path | None = None, source_hint: str | None = None,
-                  replace: bool = False) -> None:
+                  replace: bool = False, filter_mode: str | None = None, filter_exts: str = "") -> None:
         """Úprava položky: název, popis a referenční cesta source_hint (síťová databáze – uvidí
         všichni; None = beze změny) a moje místní cesta (jen tento počítač). Nový zdroj
         zveřejňované šablony se s poslední revizí porovná při příští kontrole a stane se i
@@ -567,6 +746,8 @@ class ShareManager:
         name = name.strip()
         if not name:
             raise ShareError("Zadejte název šablony.")
+        if filter_mode is not None:  # None = filtr beze změny
+            filter_mode, filter_exts = normalize_filter(FOLDER, filter_mode, filter_exts)
         upload = self.app_settings.template_link(space_id, item_id, UPLOAD)
         download = self.app_settings.template_link(space_id, item_id, DOWNLOAD)
         link = upload or download
@@ -588,6 +769,8 @@ class ShareManager:
             if item is None:
                 raise ShareError("Položka v prostoru už neexistuje.")
             db.set_item_text(item_id, name, description.strip())
+            if filter_mode is not None and item.kind == FOLDER:
+                db.set_item_filter(item_id, filter_mode, filter_exts)
             if moved and upload is not None:
                 db.set_source_hint(item_id, str(local_path))  # návrh cesty pro nové odběratele
             elif source_hint is not None:
@@ -649,8 +832,12 @@ class ShareManager:
         if revision is None:
             raise ShareError(f"Šablona „{item.name}“ zatím nemá žádnou revizi.")
         local_path = Path(local_path)
-        check_download_target(local_path, item.kind, replace)
         zip_path = items_dir(space_root, item_id) / revision.zip_name
+        try:
+            members = zip_file_names(zip_path) if item.kind == FOLDER else []
+        except ZipError as e:
+            raise ShareError(f"Šablonu se nepodařilo stáhnout: {e}") from None
+        check_download_target(local_path, item.kind, replace, members)
         try:
             unpack_revision(zip_path, local_path, item.kind)
         except (ZipError, OSError) as e:
@@ -698,12 +885,13 @@ class ShareManager:
             if item is None or revision is None:
                 continue
             try:
-                sha = source_hash(source, link["kind"])
+                sha = source_hash(source, link["kind"], item.filter_mode, split_exts(item.filter_exts))
             except (ScanError, OSError):
                 continue
             if sha != revision.sha256:
                 found.append(PendingUpload(link["space_id"], space["name"], link["item_id"],
-                                           item.name, link["kind"], str(source), sha))
+                                           item.name, link["kind"], str(source), sha,
+                                           item.filter_mode, item.filter_exts))
         return found, missing
 
     def commit_revision(self, pending: PendingUpload, comment: str) -> int:
@@ -712,7 +900,8 @@ class ShareManager:
         with tempfile.TemporaryDirectory(prefix="spm_sdilet_") as tmp:
             tmp_zip = Path(tmp) / "rev.zip"
             try:
-                sha, size = pack_revision(Path(pending.source), pending.kind, tmp_zip)
+                sha, size = pack_revision(Path(pending.source), pending.kind, tmp_zip,
+                                          pending.filter_mode, split_exts(pending.filter_exts))
             except (ScanError, ZipError, OSError) as e:
                 raise ShareError(f"Šablonu se nepodařilo zabalit: {e}") from None
             with self._write(space_root) as db:
@@ -769,11 +958,13 @@ class ShareManager:
             raise ShareError("Sdílený prostor na síti není dostupný.")
         with db:
             revision = db.latest_revision(pending.item_id)
+            previous = db.revision(pending.item_id, pending.local_revision) if pending.local_revision else None
         if revision is None:
             raise ShareError("Revize mezitím zmizela.")
         zip_path = items_dir(space_root, pending.item_id) / revision.zip_name
+        previous_zip = items_dir(space_root, pending.item_id) / previous.zip_name if previous else None
         try:
-            unpack_revision(zip_path, Path(pending.local_path), pending.kind)
+            unpack_revision(zip_path, Path(pending.local_path), pending.kind, previous_zip)
         except (ZipError, OSError) as e:
             raise ShareError(f"Aktualizaci se nepodařilo stáhnout: {e}") from None
         with self._write(space_root) as db:

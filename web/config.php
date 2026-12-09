@@ -11,15 +11,22 @@ if (!defined('SPM_WEB')) {
 }
 
 // --- aktuální verze aplikace (odpověď na hlášení – upozornění na aktualizaci) ---
-const SPM_LATEST_VERSION = '0.1.34';
-const SPM_DOWNLOAD_URL = 'https://spm.vopravil.cz/download/SPM-0.1.34.zip';
-const SPM_RELEASE_NOTES = "Sdílené šablony – oprava: odběr šablony typu soubor do existující složky (např. "
+const SPM_LATEST_VERSION = '0.1.35';
+const SPM_DOWNLOAD_URL = 'https://spm.vopravil.cz/download/SPM-0.1.35.zip';
+const SPM_RELEASE_NOTES = "Sdílené šablony: u složky lze zvolit, které soubory se sdílejí – všechny, všechny "
+    . "kromě vybraných přípon, nebo jen vybrané přípony (např. pdf; ini), s náhledem počtu souborů. "
+    . "Systémové soubory (desktop.ini, Thumbs.db, ~$…, *.tmp) se nesdílejí nikdy.\n"
+    . "Sdílené šablony: aktualizace složky u odběratele se slučuje – přepíší se jen soubory šablony, "
+    . "do Koše jdou jen ty, které ze šablony zmizely; vlastní soubory odběratele ve složce zůstanou.\n"
+    . "Pozor: databáze sdíleného prostoru je v nové verzi – aktualizujte SPM na všech počítačích, které "
+    . "sdílené šablony používají (starší verze prostor přeskočí).\n"
+    . "Ve verzi 0.1.34: Sdílené šablony – oprava: odběr šablony typu soubor do existující složky (např. "
     . "na Plochu bez názvu souboru) složku nahradil a přesunul do Koše. Teď se odmítne, okno doplní "
     . "název souboru a nechá cestu zkontrolovat.\n"
-    . "Sdílené šablony: před nahrazením existujícího souboru nebo neprázdné složky se aplikace zeptá; "
+    . "Ve verzi 0.1.34: Sdílené šablony – před nahrazením existujícího souboru se aplikace zeptá; "
     . "domovskou složku, Plochu, Dokumenty, kořen disku a jejich nadřazené složky nenahradí nikdy.\n"
-    . "Sdílené šablony: kontrola při otevření okna běží na pozadí (aplikace nezamrzne při pomalé síti), "
-    . "okno se otevře i při nedostupném prostoru nebo databázi z jiné verze; opravy úprav položek.\n"
+    . "Ve verzi 0.1.34: Sdílené šablony – kontrola při otevření okna běží na pozadí (aplikace nezamrzne "
+    . "při pomalé síti), okno se otevře i při nedostupném prostoru; opravy úprav položek.\n"
     . "Ve verzi 0.1.33: Sdílené šablony – úprava existující položky (Upravit… nebo dvojklik): název, "
     . "popis, referenční cesta pro nové odběratele a vlastní cesta, odkud se nahrává / kam se stahuje.\n"
     . "Ve verzi 0.1.33: Sdílené šablony – Zveřejňovat odtud…: nahrávat revize existující položky "

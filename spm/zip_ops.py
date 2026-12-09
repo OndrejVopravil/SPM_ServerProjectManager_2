@@ -95,19 +95,40 @@ def _safe_names(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, PurePosixPat
     return result
 
 
+def _open_zip(zip_path: Path) -> zipfile.ZipFile:
+    try:
+        return zipfile.ZipFile(zip_path)
+    except (zipfile.BadZipFile, OSError) as e:
+        raise ZipError(f"Soubor není platný zip:\n{zip_path.name}\n({e})") from None
+
+
+def _strip_top(zip_path: Path, items: list[tuple[zipfile.ZipInfo, PurePosixPath]]) -> bool:
+    """Má zip jedinou hlavní složku se stejným názvem jako zip (při rozbalení se vynechá)?"""
+    stem = unzip_folder_name(zip_path.name).lower()
+    tops = {p.parts[0].lower() for _, p in items}
+    return (len(tops) == 1 and next(iter(tops)) == stem
+            and all(len(p.parts) > 1 or info.is_dir() for info, p in items))
+
+
+def zip_file_names(zip_path: Path) -> list[str]:
+    """Relativní cesty souborů (oddělené „/“) přesně tak, jak je rozbalí extract_zip."""
+    with _open_zip(zip_path) as zf:
+        items = _safe_names(zf)
+        strip = _strip_top(zip_path, items)
+        names = []
+        for info, path in items:
+            parts = path.parts[1:] if strip else path.parts
+            if parts and not info.is_dir():
+                names.append("/".join(parts))
+    return names
+
+
 def extract_zip(zip_path: Path, dest: Path) -> list[Path]:
     """Rozbalí zip do složky dest. Má-li zip jedinou hlavní složku se stejným názvem jako
     zip (typicky zabalená složka), nevnoří se dvakrát (Vykresy/Vykresy/…). Vrací soubory."""
-    stem = unzip_folder_name(zip_path.name).lower()
-    try:
-        zf = zipfile.ZipFile(zip_path)
-    except (zipfile.BadZipFile, OSError) as e:
-        raise ZipError(f"Soubor není platný zip:\n{zip_path.name}\n({e})") from None
-    with zf:
+    with _open_zip(zip_path) as zf:
         items = _safe_names(zf)
-        tops = {p.parts[0].lower() for _, p in items}
-        strip = (len(tops) == 1 and next(iter(tops)) == stem
-                 and all(len(p.parts) > 1 or info.is_dir() for info, p in items))
+        strip = _strip_top(zip_path, items)
         files: list[Path] = []
         dest.mkdir(parents=True, exist_ok=True)
         for info, path in items:

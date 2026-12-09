@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -32,8 +33,27 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..sharing import DOWNLOAD, FILE, FOLDER, UPLOAD, ShareError, ShareItem, TargetExistsError
+from ..scanner import list_files
+from ..sharing import (
+    DOWNLOAD,
+    FILE,
+    FILTER_ALL,
+    FILTER_EXCLUDE,
+    FILTER_INCLUDE,
+    FOLDER,
+    UPLOAD,
+    ShareError,
+    ShareItem,
+    TargetExistsError,
+    file_selected,
+    filter_label,
+    format_exts,
+    normalize_filter,
+    parse_extensions,
+    split_exts,
+)
 from .timeline_style import date_time
+
 
 def file_target_fixed(parent: QWidget, edit: QLineEdit, item: ShareItem) -> bool:
     """U šablony typu soubor musí cesta vést na soubor včetně názvu. Je-li zadaná cesta
@@ -53,7 +73,7 @@ def file_target_fixed(parent: QWidget, edit: QLineEdit, item: ShareItem) -> bool
 def confirm_replace(parent: QWidget, error: TargetExistsError) -> bool:
     return QMessageBox.question(
         parent, parent.windowTitle(),
-        f"{error}\n\nStažená šablona ho nahradí – současný obsah se přesune do Koše. Pokračovat?",
+        f"{error}\n\nPůvodní verze se přesunou do Koše. Pokračovat?",
         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
 
@@ -62,13 +82,20 @@ REVISION_COLUMNS = ["Revize", "Kdy", "Kdo", "Komentář"]
 SUBSCRIBER_COLUMNS = ["Kdo", "Role", "Má revizi", "Aktuální", "Naposledy"]
 
 
-class NewItemDialog(QDialog):
-    """Název a popis nové sdílené položky."""
+FILTER_CHOICES = [(FILTER_ALL, "Všechny soubory"),
+                  (FILTER_EXCLUDE, "Všechny kromě přípon"),
+                  (FILTER_INCLUDE, "Jen soubory s příponami")]
 
-    def __init__(self, title: str, parent: QWidget | None = None):
+
+class NewItemDialog(QDialog):
+    """Název a popis nové sdílené položky; u složky navíc filtr přípon (s náhledem počtu
+    sdílených souborů, je-li známa místní složka source)."""
+
+    def __init__(self, title: str, parent: QWidget | None = None, kind: str = FILE,
+                 source: Path | None = None, filter_mode: str = FILTER_ALL, filter_exts: str = ""):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(420, 260)
+        self.resize(460, 300)
         self.name = QLineEdit()
         self.description = QPlainTextEdit()
         self.description.setPlaceholderText("Popis (nepovinný) – k čemu šablona slouží")
@@ -80,13 +107,86 @@ class NewItemDialog(QDialog):
         layout.addWidget(self.name)
         layout.addWidget(QLabel("Popis:"))
         layout.addWidget(self.description, 1)
+        self.filter_mode: QComboBox | None = None
+        self.filter_exts: QLineEdit | None = None
+        self._source = Path(source) if source else None
+        self._source_names: list[str] | None = None  # názvy souborů zdroje (načtou se jednou)
+        if kind == FOLDER:
+            self._filter_rows(layout, filter_mode, filter_exts)
         layout.addWidget(buttons)
         self.name.setFocus()
+
+    def _filter_rows(self, layout: QVBoxLayout, mode: str, exts: str) -> None:
+        layout.addWidget(QLabel("Které soubory ze složky sdílet:"))
+        self.filter_mode = QComboBox()
+        for value, text in FILTER_CHOICES:
+            self.filter_mode.addItem(text, value)
+        self.filter_mode.setCurrentIndex(max(0, self.filter_mode.findData(mode)))
+        self.filter_exts = QLineEdit(format_exts(split_exts(exts)))
+        self.filter_exts.setPlaceholderText("přípony, např.: pdf; ini")
+        row = QHBoxLayout()
+        row.addWidget(self.filter_mode)
+        row.addWidget(self.filter_exts, 1)
+        layout.addLayout(row)
+        self.filter_preview = QLabel()
+        self.filter_preview.setWordWrap(True)
+        layout.addWidget(self.filter_preview)
+        self.filter_mode.currentIndexChanged.connect(self._update_filter)
+        self.filter_exts.textChanged.connect(self._update_filter)
+        self._update_filter()
+
+    def filter_values(self) -> tuple[str, str]:
+        """(režim, text přípon) – u souboru (FILTER_ALL, "")."""
+        if self.filter_mode is None:
+            return FILTER_ALL, ""
+        return self.filter_mode.currentData(), self.filter_exts.text().strip()
+
+    def _selected_count(self) -> tuple[int, int] | None:
+        """(vybráno, celkem) souborů zdroje podle filtru; None = zdroj tu není nebo filtr je neplatný."""
+        if self._source is None or not self._source.is_dir():
+            return None
+        if self._source_names is None:
+            try:
+                self._source_names = [p.name for p in list_files(self._source)]
+            except OSError:
+                self._source_names = []
+        mode, text = self.filter_values()
+        try:
+            exts = parse_extensions(text)
+        except ShareError:
+            return None
+        chosen = sum(1 for n in self._source_names if file_selected(n, mode, exts))
+        return chosen, len(self._source_names)
+
+    def _update_filter(self) -> None:
+        mode, text = self.filter_values()
+        self.filter_exts.setEnabled(mode != FILTER_ALL)
+        notes = ["Systémové soubory (desktop.ini, Thumbs.db, ~$…, *.tmp) se nesdílejí nikdy."]
+        try:
+            parse_extensions(text)
+        except ShareError as e:
+            notes.insert(0, str(e))
+        count = self._selected_count()
+        if count is not None:
+            notes.insert(0, f"Sdílet se bude {count[0]} z {count[1]} souborů složky.")
+        self.filter_preview.setText("\n".join(notes))
 
     def _accept(self) -> None:
         if not self.name.text().strip():
             QMessageBox.warning(self, self.windowTitle(), "Zadejte název.")
             return
+        if self.filter_mode is not None:
+            mode, text = self.filter_values()
+            try:
+                normalize_filter(FOLDER, mode, text)
+            except ShareError as e:
+                QMessageBox.warning(self, self.windowTitle(), str(e))
+                return
+            count = self._selected_count()
+            if count is not None and count[0] == 0:
+                QMessageBox.warning(self, self.windowTitle(),
+                                    "Filtru neodpovídá ve složce žádný soubor – zkontrolujte přípony.")
+                return
         self.accept()
 
     def values(self) -> tuple[str, str]:
@@ -99,8 +199,10 @@ class EditItemDialog(NewItemDialog):
     tento počítač). U zveřejňované je zdroj zároveň referenční cestou – jedno pole."""
 
     def __init__(self, item: ShareItem, link: dict | None, parent: QWidget | None = None):
-        super().__init__(f"Upravit – {item.name}", parent)
-        self.resize(560, 380)
+        source = Path(link["local_path"]) if link and link["role"] == UPLOAD else None
+        super().__init__(f"Upravit – {item.name}", parent, kind=item.kind, source=source,
+                         filter_mode=item.filter_mode, filter_exts=item.filter_exts)
+        self.resize(560, 440 if item.kind == FOLDER else 380)
         self.kind = item.kind
         self.role = link["role"] if link else None
         self.name.setText(item.name)
@@ -193,9 +295,9 @@ class SubscribeDialog(QDialog):
                     "se při každé aktualizaci nahradí). Návrh podle toho, odkud ji zveřejnil zakladatel "
                     "– upravte podle svého disku:")
         else:
-            text = ("Cesta k <b>vlastní složce šablony</b> – celá se při každé aktualizaci nahradí, "
-                    "nezadávejte tedy složku s jinými soubory (např. Plochu). Návrh podle toho, odkud ji "
-                    "zveřejnil zakladatel – upravte podle svého disku:")
+            text = (f"Složka, kam se má šablona stahovat (soubory: {escape(item.filter_label)}). Při "
+                    "aktualizaci se v ní přepíší jen soubory šablony, vaše ostatní soubory zůstanou. "
+                    "Návrh podle toho, odkud ji zveřejnil zakladatel – upravte podle svého disku:")
         hint = QLabel(text)
         hint.setWordWrap(True)
         self.path = QLineEdit(item.source_hint)
@@ -455,13 +557,15 @@ class SharingDialog(QDialog):
             source = QFileDialog.getExistingDirectory(self, "Složka k zveřejnění")
         if not source:
             return
-        dlg = NewItemDialog("Přidat soubor" if kind == FILE else "Přidat složku", self)
+        dlg = NewItemDialog("Přidat soubor" if kind == FILE else "Přidat složku", self, kind=kind,
+                            source=Path(source))
         dlg.name.setText(Path(source).stem if kind == FILE else Path(source).name)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         name, description = dlg.values()
         try:
-            item_id = self.manager.create_item(space_id, Path(source), kind, name, description)
+            item_id = self.manager.create_item(space_id, Path(source), kind, name, description,
+                                               *dlg.filter_values())
         except ShareError as e:
             QMessageBox.critical(self, "Přidat položku", str(e))
             return
@@ -478,19 +582,23 @@ class SharingDialog(QDialog):
             return
         name, description = dlg.values()
         path = dlg.local_path()
+        new_filter = self._changed_filter(item, dlg)
+        if new_filter is not None and not self._confirm_filter_change(item, new_filter):
+            return
+        mode, exts = new_filter if new_filter is not None else (None, "")
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)  # u odběru se stahuje
         error = None
         args = (space_id, item.item_id, name, description, Path(path) if path else None, dlg.source_hint())
         try:
             try:
-                self.manager.edit_item(*args)
+                self.manager.edit_item(*args, filter_mode=mode, filter_exts=exts)
             except TargetExistsError as e:
                 QApplication.restoreOverrideCursor()
                 replace = confirm_replace(self, e)
                 QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
                 if not replace:
                     return  # finally obnoví kurzor
-                self.manager.edit_item(*args, replace=True)
+                self.manager.edit_item(*args, replace=True, filter_mode=mode, filter_exts=exts)
         except (ShareError, OSError, sqlite3.Error) as e:
             error = str(e)
         finally:
@@ -499,6 +607,35 @@ class SharingDialog(QDialog):
             QMessageBox.critical(self, "Upravit položku", error)
             return
         self.reload_items(select=item.item_id)
+
+    @staticmethod
+    def _changed_filter(item: ShareItem, dlg: EditItemDialog) -> tuple[str, str] | None:
+        """Nový filtr (režim, text přípon), liší-li se od uloženého; jinak None."""
+        if item.kind != FOLDER:
+            return None
+        mode, text = dlg.filter_values()
+        try:
+            new = normalize_filter(FOLDER, mode, text)
+        except ShareError:
+            return mode, text  # chybu ohlásí edit_item
+        return None if new == (item.filter_mode, item.filter_exts) else (mode, text)
+
+    def _confirm_filter_change(self, item: ShareItem, new_filter: tuple[str, str]) -> bool:
+        mode, text = new_filter
+        try:
+            label = filter_label(*normalize_filter(FOLDER, mode, text))
+        except ShareError:
+            return True  # neplatný filtr – edit_item ho odmítne
+        return QMessageBox.question(
+            self, "Změna filtru",
+            f"Změnit, které soubory šablona „{item.name}“ obsahuje?\n\n"
+            f"Nyní: {item.filter_label}\nNově: {label}\n\n"
+            "• Na počítači, odkud se šablona zveřejňuje, se při příští kontrole nabídne nová revize.\n"
+            "• Soubory, které do šablony přestanou patřit, se odběratelům při aktualizaci přesunou do "
+            "Koše; nově zahrnuté přepíší jejich stejnojmenné soubory (původní do Koše).\n"
+            "• Ostatní soubory odběratelů ve složce zůstanou.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
 
     def remove_item(self) -> None:
         space_id, item = self._selected()
@@ -531,6 +668,7 @@ class SharingDialog(QDialog):
         self.detail_title.setText(
             f"<b>{escape(item.name)}</b> ({what}, revize {item.current_revision})"
             + (f"<br>{escape(item.description)}" if item.description else "")
+            + (f"<br><small>Soubory: {escape(item.filter_label)}</small>" if item.kind == FOLDER else "")
             + (f"<br><small>Referenční cesta: {escape(item.source_hint)}</small>" if item.source_hint else ""))
         upload_link = self.manager.app_settings.template_link(space_id, item.item_id, UPLOAD)
         download_link = self.manager.app_settings.template_link(space_id, item.item_id, DOWNLOAD)
