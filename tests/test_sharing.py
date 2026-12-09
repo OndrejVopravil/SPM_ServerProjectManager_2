@@ -1,4 +1,5 @@
 """Sdílené šablony (spm/sharing.py): zveřejnění, odběr, kontrola změn a aktualizací."""
+import os
 from pathlib import Path
 
 import pytest
@@ -292,3 +293,119 @@ def test_adopt_upload_on_other_computer(space, tmp_path):
     assert bob.commit_revision(pending, "od Boba") == 2
     with pytest.raises(ShareError):                                     # podruhé nejde
         bob.adopt_upload(bob_space, item_id, bob_source)
+
+
+def test_edit_download_same_path_variant_does_not_redownload(space, tmp_path):
+    """Koncové lomítko / jiný zápis téže cesty není přesun – místní kopie se nepřepíše."""
+    source = tmp_path / "zdroj"
+    write(source / "a.txt", "v1")
+    alice_app, alice = manager(tmp_path, "alice")
+    item_id = alice.create_item(alice_app.add_share_space("Šablony", str(space)), source, FOLDER, "X", "")
+    bob_app, bob = manager(tmp_path, "bob")
+    bob_space = bob_app.add_share_space("Šablony", str(space))
+    target = tmp_path / "bob" / "sablony"
+    bob.subscribe(bob_space, item_id, target)
+    write(target / "a.txt", "místní úprava")
+    bob.edit_item(bob_space, item_id, "X", "", Path(str(target) + os.sep))
+    assert (target / "a.txt").read_text(encoding="utf-8") == "místní úprava"
+    with pytest.raises(ShareError):                                     # relativní cesta
+        bob.edit_item(bob_space, item_id, "X", "", Path("relativni"))
+
+
+def test_edit_download_path_of_deleted_item_changes_nothing(space, tmp_path):
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    alice_app, alice = manager(tmp_path, "alice")
+    alice_space = alice_app.add_share_space("Šablony", str(space))
+    item_id = alice.create_item(alice_space, source, FILE, "X", "")
+    bob_app, bob = manager(tmp_path, "bob")
+    bob_space = bob_app.add_share_space("Šablony", str(space))
+    old = tmp_path / "bob" / "x.ini"
+    bob.subscribe(bob_space, item_id, old)
+    alice.delete_item(alice_space, item_id)
+    new = tmp_path / "bob" / "jinde" / "x.ini"
+    with pytest.raises(ShareError):
+        bob.edit_item(bob_space, item_id, "X", "", new)
+    assert not new.exists()
+    assert bob_app.template_link(bob_space, item_id, DOWNLOAD)["local_path"] == str(old)
+
+
+def test_commit_revision_write_error_is_share_error(space, tmp_path, monkeypatch):
+    import shutil
+    source = tmp_path / "zdroj.ini"
+    write(source, "v1")
+    app, mgr = manager(tmp_path, "alice")
+    space_id = app.add_share_space("Šablony", str(space))
+    item_id = mgr.create_item(space_id, source, FILE, "X", "")
+    write(source, "v2")
+    (pending,), _ = mgr.pending_uploads()
+
+    def full(*a, **k):
+        raise OSError("disk je plný")
+    monkeypatch.setattr(shutil, "copy2", full)
+    with pytest.raises(ShareError):
+        mgr.commit_revision(pending, "x")
+    assert mgr.list_items(space_id)[0].current_revision == 1            # bez záznamu revize
+
+
+# --- pojistky cíle stahování (soubor do složky nesmí nahradit celou složku) --------------------
+
+def _shared_item(space, tmp_path, kind):
+    if kind == FILE:
+        source = tmp_path / "zdroj" / "test.txt"
+        write(source, "šablona")
+    else:
+        source = tmp_path / "zdroj"
+        write(source / "a.txt", "šablona")
+    alice_app, alice = manager(tmp_path, "alice")
+    item_id = alice.create_item(alice_app.add_share_space("Šablony", str(space)), source, kind, "X", "")
+    bob_app, bob = manager(tmp_path, "bob")
+    return bob_app, bob, bob_app.add_share_space("Šablony", str(space)), item_id
+
+
+def test_file_item_into_existing_folder_is_refused(space, tmp_path):
+    """Hlášený případ: soubor odebíraný „na Plochu“ (cesta ke složce bez názvu souboru)."""
+    bob_app, bob, bob_space, item_id = _shared_item(space, tmp_path, FILE)
+    plocha = tmp_path / "Plocha"
+    write(plocha / "dulezity.docx", "nesmí zmizet")
+    with pytest.raises(ShareError, match="včetně názvu"):
+        bob.subscribe(bob_space, item_id, plocha, replace=True)
+    assert (plocha / "dulezity.docx").read_text(encoding="utf-8") == "nesmí zmizet"
+    assert bob_app.template_link(bob_space, item_id, DOWNLOAD) is None
+    bob.subscribe(bob_space, item_id, plocha / "test.txt")             # správně: včetně názvu
+    assert (plocha / "test.txt").read_text(encoding="utf-8") == "šablona"
+    assert (plocha / "dulezity.docx").exists()
+
+
+def test_existing_target_needs_replace(space, tmp_path):
+    from spm.sharing import TargetExistsError
+    bob_app, bob, bob_space, item_id = _shared_item(space, tmp_path, FOLDER)
+    target = tmp_path / "moje"
+    write(target / "cizi.txt", "moje data")
+    with pytest.raises(TargetExistsError):
+        bob.subscribe(bob_space, item_id, target)
+    assert (target / "cizi.txt").exists() and bob_app.template_link(bob_space, item_id, DOWNLOAD) is None
+    empty = tmp_path / "prazdna"
+    empty.mkdir()
+    bob.subscribe(bob_space, item_id, empty)                            # prázdná složka – bez dotazu
+    assert (empty / "a.txt").exists()
+
+
+def test_protected_folders_are_refused_by_check():
+    """Jen kontrola (nic nemaže): domovská složka, Plocha, kořen disku i jejich nadřazené složky."""
+    from spm.sharing import check_download_target
+    for target in (Path.home(), Path.home() / "Desktop", Path(Path.home().anchor), Path.home().parent):
+        with pytest.raises(ShareError, match="nelze stahovat"):
+            check_download_target(target, FOLDER, replace=True)
+
+
+def test_protected_folder_is_kept_on_subscribe(space, tmp_path, monkeypatch):
+    """Chráněná složka (zde podvržená dočasná) se při odběru nenahradí ani s replace=True."""
+    from spm import sharing
+    bob_app, bob, bob_space, item_id = _shared_item(space, tmp_path, FOLDER)
+    fake_desktop = tmp_path / "Plocha"
+    write(fake_desktop / "dulezity.docx", "nesmí zmizet")
+    monkeypatch.setattr(sharing, "_protected_dirs", lambda: {sharing._same_path_key(fake_desktop)})
+    with pytest.raises(ShareError, match="nelze stahovat"):
+        bob.subscribe(bob_space, item_id, fake_desktop, replace=True)
+    assert (fake_desktop / "dulezity.docx").exists()

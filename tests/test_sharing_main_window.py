@@ -11,6 +11,14 @@ def write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def finish_checks(w) -> None:
+    """Kontrola sdílení běží na pozadí – počkat na ni (i na navazující) a doručit výsledky."""
+    from PySide6.QtWidgets import QApplication
+    for _ in range(3):
+        w._sharing_check.wait(5)
+        QApplication.processEvents()
+
+
 @pytest.fixture
 def qapp():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -24,6 +32,8 @@ def window(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "APP_DIR", tmp_path / "app")
     from spm.config import AppSettings, Settings
     from spm.gui.main_window import MainWindow
+    # bez úvodních kroků (výzva k nastavení, kontroly při startu) – testy zpracovávají události
+    monkeypatch.setattr(MainWindow, "_startup", lambda self: None)
     app = AppSettings.from_settings(Settings(local_root=str(tmp_path / "local")), name="W")
     w = MainWindow(app)
     yield w, tmp_path
@@ -171,6 +181,7 @@ def test_open_sharing_offers_new_revision_before_dialog(window, monkeypatch):
                         lambda *a, **k: order.append("komentář") or ("oprava", True))
     monkeypatch.setattr(SharingDialog, "exec", lambda self: order.append("okno") or 0)
     w.open_sharing()
+    finish_checks(w)
     assert order == ["komentář", "okno"]
     assert w.sharing.revisions(space_id, item_id)[0].number == 2
 
@@ -201,6 +212,7 @@ def test_open_sharing_offers_download_before_dialog(window, monkeypatch):
                         lambda self: next(b for b in self.buttons() if b.text() == "Aktualizovat"))
     monkeypatch.setattr(SharingDialog, "exec", lambda self: order.append("okno") or 0)
     w.open_sharing()
+    finish_checks(w)
     assert order == ["nabídka", "okno"]
     assert target.read_text(encoding="utf-8") == "v2"
     assert w.btn_share_update.isHidden()
@@ -224,10 +236,38 @@ def test_background_check_result_dropped_after_cancel(qapp):
 
     check = SharingCheck(None)
     got = []
-    check.done.connect(got.append)
+    check.done.connect(lambda *a: got.append(a))
     check.start(SlowManager())
     check.cancel()
     release.set()
     check.wait(5)
     qapp.processEvents()
     assert got == []
+
+
+def test_stale_result_already_queued_is_dropped_in_slot(window, monkeypatch):
+    """Výsledek odeslaný těsně před začátkem jiné kontroly (už ve frontě událostí) se zahodí."""
+    w, _tmp = window
+    offered = []
+    monkeypatch.setattr(w, "_on_sharing_checked", lambda result: offered.append(result))
+    stale = w._sharing_check.generation
+    w._sharing_check.cancel()
+    w._on_sharing_check_done(stale, "full", ([], [], []))
+    assert offered == []
+
+
+def test_open_sharing_opens_window_even_if_check_fails(window, monkeypatch):
+    """Databáze prostoru z jiné verze (nebo chyba sqlite) nesmí zablokovat otevření okna."""
+    from spm.gui.sharing_dialog import SharingDialog
+    from spm.sharing import DbVersionError
+    w, _tmp = window
+
+    def fail():
+        raise DbVersionError("jiná verze")
+    monkeypatch.setattr(w.sharing, "pending_uploads", fail)
+    opened = []
+    monkeypatch.setattr(SharingDialog, "exec", lambda self: opened.append(True) or 0)
+    w.open_sharing()
+    finish_checks(w)
+    assert opened == [True]
+    assert not w._sharing_opening

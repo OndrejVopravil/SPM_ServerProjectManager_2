@@ -4,6 +4,7 @@ spm/sharing.py). Otevírá se z hlavního okna, nezávisle na záložkách proje
 from __future__ import annotations
 
 import os
+import sqlite3
 from html import escape
 from pathlib import Path
 
@@ -31,8 +32,31 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..sharing import DOWNLOAD, FILE, FOLDER, UPLOAD, ShareError, ShareItem
+from ..sharing import DOWNLOAD, FILE, FOLDER, UPLOAD, ShareError, ShareItem, TargetExistsError
 from .timeline_style import date_time
+
+def file_target_fixed(parent: QWidget, edit: QLineEdit, item: ShareItem) -> bool:
+    """U šablony typu soubor musí cesta vést na soubor včetně názvu. Je-li zadaná cesta
+    existující složka, doplní do pole název souboru (podle zdroje zakladatele) a vrátí True –
+    uživatel cestu zkontroluje a potvrdí znovu."""
+    path = edit.text().strip()
+    if item.kind != FILE or not os.path.isdir(path):
+        return False
+    name = Path(item.source_hint).name if item.source_hint else item.name
+    edit.setText(os.path.join(os.path.normpath(path), name))
+    QMessageBox.information(parent, parent.windowTitle(),
+                            "Zadaná cesta je složka – šablona se stahuje jako soubor, proto jsem doplnil "
+                            f"jeho název:\n\n{edit.text()}\n\nZkontrolujte cestu a potvrďte znovu.")
+    return True
+
+
+def confirm_replace(parent: QWidget, error: TargetExistsError) -> bool:
+    return QMessageBox.question(
+        parent, parent.windowTitle(),
+        f"{error}\n\nStažená šablona ho nahradí – současný obsah se přesune do Koše. Pokračovat?",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+
 
 REVISION_COLUMNS = ["Revize", "Kdy", "Kdo", "Komentář"]
 SUBSCRIBER_COLUMNS = ["Kdo", "Role", "Má revizi", "Aktuální", "Naposledy"]
@@ -84,6 +108,8 @@ class EditItemDialog(NewItemDialog):
         what = "soubor" if item.kind == FILE else "složka"
         self.path: QLineEdit | None = None
         self.hint: QLineEdit | None = None
+        self._orig_hint = item.source_hint
+        self.item = item
         if self.role != UPLOAD:
             self.hint = self._path_row(
                 f"Referenční cesta ({what}) – výchozí návrh, kam si položku stáhnou noví odběratelé "
@@ -122,6 +148,9 @@ class EditItemDialog(NewItemDialog):
             path = QFileDialog.getExistingDirectory(self, self.windowTitle(), current)
         elif must_exist:
             path, _ = QFileDialog.getOpenFileName(self, self.windowTitle(), current)
+        elif edit is self.hint:  # jen návrh cesty – nic se nepřepisuje
+            path, _ = QFileDialog.getSaveFileName(self, self.windowTitle(), current,
+                                                  options=QFileDialog.Option.DontConfirmOverwrite)
         else:
             path, _ = QFileDialog.getSaveFileName(self, self.windowTitle(), current)
         if path:
@@ -131,14 +160,22 @@ class EditItemDialog(NewItemDialog):
         if self.path is not None and not self.path.text().strip():
             QMessageBox.warning(self, self.windowTitle(), "Zadejte cestu.")
             return
+        if self.path is not None and not os.path.isabs(self.path.text().strip()):
+            QMessageBox.warning(self, self.windowTitle(), "Zadejte úplnou cestu (včetně disku).")
+            return
+        if self.role == DOWNLOAD and file_target_fixed(self, self.path, self.item):
+            return
         super()._accept()
 
     def local_path(self) -> str | None:
         return self.path.text().strip() if self.path is not None else None
 
     def source_hint(self) -> str | None:
-        """Referenční cesta (None = pole tu není – u zveřejňované ji určuje zdroj)."""
-        return self.hint.text().strip() if self.hint is not None else None
+        """Referenční cesta (None = beze změny: pole tu není – u zveřejňované ji určuje zdroj –
+        nebo ji uživatel nezměnil; pak se nepřepíše případná souběžná změna jinde)."""
+        if self.hint is None or self.hint.text().strip() == self._orig_hint.strip():
+            return None
+        return self.hint.text().strip()
 
 
 class SubscribeDialog(QDialog):
@@ -148,11 +185,18 @@ class SubscribeDialog(QDialog):
     def __init__(self, item: ShareItem, parent: QWidget | None = None):
         super().__init__(parent)
         self.kind = item.kind
+        self.item = item
         self.setWindowTitle(f"Odebírat – {item.name}")
         self.resize(560, 140)
-        what = "soubor" if item.kind == FILE else "složku"
-        hint = QLabel(f"Kam se má {what} stahovat. Návrh podle toho, odkud ji zveřejnil "
-                     f"zakladatel – upravte podle svého disku:")
+        if item.kind == FILE:
+            text = ("Celá cesta k souboru <b>včetně jeho názvu</b>, kam se má šablona stahovat (soubor "
+                    "se při každé aktualizaci nahradí). Návrh podle toho, odkud ji zveřejnil zakladatel "
+                    "– upravte podle svého disku:")
+        else:
+            text = ("Cesta k <b>vlastní složce šablony</b> – celá se při každé aktualizaci nahradí, "
+                    "nezadávejte tedy složku s jinými soubory (např. Plochu). Návrh podle toho, odkud ji "
+                    "zveřejnil zakladatel – upravte podle svého disku:")
+        hint = QLabel(text)
         hint.setWordWrap(True)
         self.path = QLineEdit(item.source_hint)
         browse = QPushButton("Procházet…")
@@ -177,11 +221,16 @@ class SubscribeDialog(QDialog):
         else:
             path = QFileDialog.getExistingDirectory(self, "Kam stahovat", self.path.text())
         if path:
-            self.path.setText(path)
+            self.path.setText(os.path.normpath(path))
 
     def _accept(self) -> None:
         if not self.path.text().strip():
             QMessageBox.warning(self, self.windowTitle(), "Zadejte cestu.")
+            return
+        if not os.path.isabs(self.path.text().strip()):
+            QMessageBox.warning(self, self.windowTitle(), "Zadejte úplnou cestu (včetně disku).")
+            return
+        if file_target_fixed(self, self.path, self.item):
             return
         self.accept()
 
@@ -430,14 +479,25 @@ class SharingDialog(QDialog):
         name, description = dlg.values()
         path = dlg.local_path()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)  # u odběru se stahuje
+        error = None
+        args = (space_id, item.item_id, name, description, Path(path) if path else None, dlg.source_hint())
         try:
-            self.manager.edit_item(space_id, item.item_id, name, description,
-                                   Path(path) if path else None, dlg.source_hint())
-        except ShareError as e:
+            try:
+                self.manager.edit_item(*args)
+            except TargetExistsError as e:
+                QApplication.restoreOverrideCursor()
+                replace = confirm_replace(self, e)
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                if not replace:
+                    return  # finally obnoví kurzor
+                self.manager.edit_item(*args, replace=True)
+        except (ShareError, OSError, sqlite3.Error) as e:
+            error = str(e)
+        finally:
             QApplication.restoreOverrideCursor()
-            QMessageBox.critical(self, "Upravit položku", str(e))
+        if error is not None:
+            QMessageBox.critical(self, "Upravit položku", error)
             return
-        QApplication.restoreOverrideCursor()
         self.reload_items(select=item.item_id)
 
     def remove_item(self) -> None:
@@ -505,9 +565,15 @@ class SharingDialog(QDialog):
         dlg = SubscribeDialog(item, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
+        target = Path(dlg.local_path())
         try:
-            self.manager.subscribe(space_id, item.item_id, Path(dlg.local_path()))
-        except ShareError as e:
+            try:
+                self.manager.subscribe(space_id, item.item_id, target)
+            except TargetExistsError as e:
+                if not confirm_replace(self, e):
+                    return
+                self.manager.subscribe(space_id, item.item_id, target, replace=True)
+        except (ShareError, OSError, sqlite3.Error) as e:
             QMessageBox.critical(self, "Odebírat", str(e))
             return
         self.reload_details()
@@ -536,11 +602,11 @@ class SharingDialog(QDialog):
         if not source:
             return
         source = os.path.normpath(source)
-        if not self._confirm_adopt(space_id, item, source):
-            return
         try:
+            if not self._confirm_adopt(space_id, item, source):
+                return
             self.manager.adopt_upload(space_id, item.item_id, Path(source))
-        except ShareError as e:
+        except (ShareError, OSError, sqlite3.Error) as e:
             QMessageBox.critical(self, "Zveřejňovat odtud", str(e))
             return
         self.reload_items(select=item.item_id)

@@ -225,7 +225,13 @@ class UsageCheck(QObject):
 class SharingCheck(QObject):
     """Kontrola sdílených šablon na pozadí – při spuštění i ručně (viz sharing.py)."""
 
-    done = Signal(object)  # (pending_uploads, missing_sources, pending_downloads) nebo None při chybě
+    # (generace, režim, výsledek); výsledek = (pending_uploads, missing_sources, pending_downloads)
+    # nebo None při chybě
+    done = Signal(int, str, object)
+
+    FULL = "full"            # při startu: nabídnout nahrání i stažení
+    OPEN = "open"            # před otevřením okna Sdílené šablony – pak se okno otevře
+    DOWNLOADS = "downloads"  # po zavření okna: jen stav tlačítka s aktualizacemi
 
     def __init__(self, parent: QObject):
         super().__init__(parent)
@@ -239,21 +245,21 @@ class SharingCheck(QObject):
         """Výsledek právě běžící kontroly se zahodí (mezitím se zkontrolovalo jinak)."""
         self.generation += 1
 
-    def start(self, manager: ShareManager) -> None:
+    def start(self, manager: ShareManager, mode: str = FULL) -> None:
         self.generation += 1
         generation = self.generation
 
         def run() -> None:
             try:
-                uploads, missing = manager.pending_uploads()
+                uploads, missing = ([], []) if mode == self.DOWNLOADS else manager.pending_uploads()
                 downloads = manager.pending_downloads()
                 result = (uploads, missing, downloads)
-            except OSError:
+            except Exception:  # síť, databáze z jiné verze (DbVersionError), sqlite – nic nenabízet
                 result = None
             if generation != self.generation:
                 return
             try:
-                self.done.emit(result)
+                self.done.emit(generation, mode, result)
             except RuntimeError:  # okno mezitím zaniklo
                 pass
         self.thread = threading.Thread(target=run, daemon=True, name="SPM-sdileni")
@@ -367,7 +373,8 @@ class MainWindow(QMainWindow):
         self._usage_check.done.connect(self._on_update_info)
         self._update_info: usage.UpdateInfo | None = None
         self._sharing_check = SharingCheck(self)
-        self._sharing_check.done.connect(self._on_sharing_checked)
+        self._sharing_check.done.connect(self._on_sharing_check_done)
+        self._sharing_opening = False  # běží kontrola před otevřením okna Sdílené šablony
         self._pending_downloads: list[PendingDownload] = []
         self._messages_pending = 0
         # návrat do aplikace z jiné (klepnutí, Alt+Tab, hlavní panel) -> obnovit seznam
@@ -3383,33 +3390,42 @@ class MainWindow(QMainWindow):
 
     def open_sharing(self) -> None:
         """Při otevření okna nejdřív nabídne nahrání změněných vlastních šablon a stažení
-        novějších revizí odebíraných – okno pak ukazuje už aktuální stav."""
-        self._sharing_check.cancel()  # výsledek kontroly na pozadí by nabídl totéž podruhé
+        novějších revizí odebíraných – okno pak ukazuje už aktuální stav. Kontrola běží na
+        pozadí (síť, hash zdrojů) – okno se otevře až z _on_sharing_check_done."""
+        if self._sharing_opening or self._closing:
+            return
+        self._sharing_opening = True
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            uploads, missing = self.sharing.pending_uploads()
-            result = (uploads, missing, self.sharing.pending_downloads())
-        except OSError:
-            result = None
-        finally:
+        # nová generace – výsledek kontroly při startu by nabídl totéž podruhé
+        self._sharing_check.start(self.sharing, SharingCheck.OPEN)
+
+    def _on_sharing_check_done(self, generation: int, mode: str, result) -> None:
+        if generation != self._sharing_check.generation:
+            return  # zastaralý výsledek (mezitím začala jiná kontrola)
+        if mode == SharingCheck.OPEN:
+            self._sharing_opening = False
             QApplication.restoreOverrideCursor()
-        self._on_sharing_checked(result)
-        if result is not None and result[2]:
-            self.show_share_updates()
-        dlg = SharingDialog(self.sharing, self)
-        self._exec_dialog(dlg, "sharing")
-        dlg.deleteLater()
-        # v okně mohl přibýt nebo skončit odběr – jen stav tlačítka, bez dalších dotazů
-        try:
-            self._set_share_downloads(self.sharing.pending_downloads())
-        except OSError:
-            pass
+            if self._closing:
+                return
+            self._on_sharing_checked(result)
+            if result is not None and result[2]:
+                self.show_share_updates()
+            dlg = SharingDialog(self.sharing, self)
+            self._exec_dialog(dlg, "sharing")
+            dlg.deleteLater()
+            # v okně mohl přibýt nebo skončit odběr – jen stav tlačítka, bez dalších dotazů
+            self._sharing_check.start(self.sharing, SharingCheck.DOWNLOADS)
+        elif mode == SharingCheck.DOWNLOADS:
+            if result is not None and not self._closing:
+                self._set_share_downloads(result[2])
+        else:
+            self._on_sharing_checked(result)
 
     def check_sharing(self, force: bool = False) -> None:
         """Vlastní změněné šablony (role upload) se nabídnou k nahrání nové revize; u odebíraných
         (role download) se upozorní na dostupnou aktualizaci. Na pozadí při startu (při otevření
         okna Sdílené šablony viz open_sharing); nedostupný prostor (síť) se potichu přeskočí."""
-        if self._closing or (self._sharing_check.running() and not force):
+        if self._closing or self._sharing_opening or (self._sharing_check.running() and not force):
             return
         self._sharing_check.start(self.sharing)
 

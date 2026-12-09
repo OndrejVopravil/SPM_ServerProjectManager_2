@@ -99,6 +99,11 @@ class DbVersionError(ShareError):
     pass
 
 
+class TargetExistsError(ShareError):
+    """Cíl stahování už existuje – jeho obsah by se přesunul do Koše. GUI se zeptá a zavolá
+    subscribe znovu s replace=True."""
+
+
 def db_path(space_root: Path) -> Path:
     return space_root / SHARE_DIR / DB_NAME
 
@@ -368,6 +373,58 @@ def unpack_revision(zip_path: Path, target: Path, kind: str) -> None:
         os.replace(tmp_dir, target)
 
 
+def _protected_dirs() -> set[str]:
+    """Složky, které stahovaná šablona nesmí nikdy nahradit: domovská složka uživatele, její
+    podsložky (Plocha, Dokumenty, Stažené…) a skutečné umístění Plochy a Dokumentů (bývají
+    přesměrované jinam, např. na D:)."""
+    dirs = []
+    home = Path.home()
+    dirs.append(home)
+    dirs.extend(home / n for n in ("Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos",
+                                   "OneDrive", "AppData"))
+    try:
+        dirs.extend(p for p in home.iterdir() if p.is_dir())
+    except OSError:
+        pass
+    if os.name == "nt":
+        import ctypes
+        for csidl in (0x0010, 0x0005, 0x0027, 0x000E, 0x001A, 0x001C):  # Plocha, Dokumenty, Obrázky, Videa, AppData…
+            buf = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf) == 0 and buf.value:
+                dirs.append(Path(buf.value))
+    return {_same_path_key(d) for d in dirs}
+
+
+def check_download_target(target: Path, kind: str, replace: bool = False) -> None:
+    """Pojistka před prvním stažením odebírané šablony na target (při změně cesty také).
+    Stažení nahrazuje cíl celý – soubor souborem, složku složkou – takže cesta musí vést
+    přímo na soubor (včetně názvu), resp. na vlastní složku šablony."""
+    target = Path(target)
+    if not target.is_absolute():
+        raise ShareError(f"Zadejte úplnou cestu (včetně disku): {target}")
+    key = _same_path_key(target)
+    protected = _protected_dirs()
+    if target.parent == target or key in protected             or any(p.startswith(key.rstrip(os.sep) + os.sep) for p in protected):
+        raise ShareError(f"Do „{target}“ nelze stahovat – stažení by celou složku nahradilo šablonou. "
+                         f"Zvolte cestu uvnitř, např. {target / 'Sablona'}.")
+    if kind == FILE and target.is_dir():
+        raise ShareError(f"„{target}“ je složka. U šablony typu soubor zadejte celou cestu k souboru "
+                         f"včetně názvu, např. {target / 'sablona.txt'}.")
+    if kind == FOLDER and target.is_file():
+        raise ShareError(f"„{target}“ je soubor – zadejte cestu ke složce.")
+    if replace or not target.exists():
+        return
+    if kind == FILE:
+        raise TargetExistsError(f"Soubor „{target}“ už existuje.")
+    if any(target.iterdir()):
+        raise TargetExistsError(f"Složka „{target}“ už existuje a není prázdná.")
+
+
+def _same_path_key(path) -> str:
+    """Klíč pro porovnání cest (velikost písmen, lomítka, koncové lomítko, „.“ a „..“)."""
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+
+
 # --- správce: propojuje síťovou databázi prostoru a místní nastavení (template_links) ---------
 
 @dataclass(frozen=True)
@@ -501,7 +558,8 @@ class ShareManager:
         return item_id
 
     def edit_item(self, space_id: str, item_id: str, name: str, description: str,
-                  local_path: Path | None = None, source_hint: str | None = None) -> None:
+                  local_path: Path | None = None, source_hint: str | None = None,
+                  replace: bool = False) -> None:
         """Úprava položky: název, popis a referenční cesta source_hint (síťová databáze – uvidí
         všichni; None = beze změny) a moje místní cesta (jen tento počítač). Nový zdroj
         zveřejňované šablony se s poslední revizí porovná při příští kontrole a stane se i
@@ -512,8 +570,10 @@ class ShareManager:
         upload = self.app_settings.template_link(space_id, item_id, UPLOAD)
         download = self.app_settings.template_link(space_id, item_id, DOWNLOAD)
         link = upload or download
+        if local_path is not None and link is not None and not Path(local_path).is_absolute():
+            raise ShareError(f"Zadejte úplnou cestu (včetně disku): {local_path}")
         moved = (local_path is not None and link is not None
-                 and os.path.normcase(str(local_path)) != os.path.normcase(link["local_path"]))
+                 and _same_path_key(local_path) != _same_path_key(link["local_path"]))
         if moved and upload is not None:
             local_path = Path(local_path)
             if link["kind"] == FILE and not local_path.is_file():
@@ -521,7 +581,8 @@ class ShareManager:
             if link["kind"] == FOLDER and not local_path.is_dir():
                 raise ShareError(f"Složka neexistuje: {local_path}")
         if moved and download is not None:
-            self.subscribe(space_id, item_id, Path(local_path))  # nejdřív stáhnout – při chybě beze změn
+            # nejdřív stáhnout – při chybě beze změn
+            self.subscribe(space_id, item_id, Path(local_path), replace=replace)
         with self._write(self.space_root(space_id)) as db:
             item = db.item(item_id, include_deleted=False)
             if item is None:
@@ -573,20 +634,22 @@ class ShareManager:
 
     # --- odběr (download) -------------------------------------------------------------
 
-    def subscribe(self, space_id: str, item_id: str, local_path: Path) -> None:
-        """Nastaví položku jako odběr (download) a rovnou stáhne aktuální revizi na local_path."""
+    def subscribe(self, space_id: str, item_id: str, local_path: Path, replace: bool = False) -> None:
+        """Nastaví položku jako odběr (download) a rovnou stáhne aktuální revizi na local_path.
+        Existující cíl se nahradí (do Koše) jen s replace=True – jinak TargetExistsError."""
         space_root = self.space_root(space_id)
         db = self._read(space_root)
         if db is None:
             raise ShareError("Sdílený prostor na síti není dostupný.")
         with db:
-            item = db.item(item_id)
+            item = db.item(item_id, include_deleted=False)
             if item is None:
                 raise ShareError("Položka v prostoru už neexistuje.")
             revision = db.latest_revision(item_id)
         if revision is None:
             raise ShareError(f"Šablona „{item.name}“ zatím nemá žádnou revizi.")
         local_path = Path(local_path)
+        check_download_target(local_path, item.kind, replace)
         zip_path = items_dir(space_root, item_id) / revision.zip_name
         try:
             unpack_revision(zip_path, local_path, item.kind)
@@ -625,8 +688,8 @@ class ShareManager:
                 continue
             try:
                 db = self._read(Path(space["root"]))
-            except OSError:
-                continue  # síť nedostupná – zkusí se příště
+            except (OSError, sqlite3.Error, DbVersionError):
+                continue  # síť nedostupná / databáze z jiné verze – zkusí se příště
             if db is None:
                 continue
             with db:
@@ -656,8 +719,11 @@ class ShareManager:
                 number = db.next_revision_number(pending.item_id)
                 zip_name = f"rev_{number:04d}.zip"
                 dest = items_dir(space_root, pending.item_id) / zip_name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(tmp_zip, dest)
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(tmp_zip, dest)
+                except OSError as e:
+                    raise ShareError(f"Revizi se nepodařilo uložit do sdíleného prostoru: {e}") from None
                 db.add_revision(pending.item_id, number, self.user, self.pc, comment.strip(), sha, size,
                                 zip_name)
                 db.set_subscription(pending.item_id, self.user, self.pc, self.display_name, UPLOAD, number)
@@ -676,7 +742,7 @@ class ShareManager:
                 continue
             try:
                 db = self._read(Path(space["root"]))
-            except OSError:
+            except (OSError, sqlite3.Error, DbVersionError):
                 continue
             if db is None:
                 continue

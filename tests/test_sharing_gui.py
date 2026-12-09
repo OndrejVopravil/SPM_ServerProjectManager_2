@@ -145,13 +145,13 @@ def test_edit_dialog_fields_by_role(setup):
     try:
         none = EditItemDialog(item, None)
         dialogs.append(none)
-        assert none.source_hint() == "D:/Sablony/x.ini" and none.local_path() is None
+        assert none.hint.text() == "D:/Sablony/x.ini" and none.local_path() is None
         down = EditItemDialog(item, {"role": DOWNLOAD, "local_path": "C:/moje/x.ini"})
         dialogs.append(down)
-        assert down.source_hint() == "D:/Sablony/x.ini" and down.local_path() == "C:/moje/x.ini"
+        assert down.hint.text() == "D:/Sablony/x.ini" and down.local_path() == "C:/moje/x.ini"
         up = EditItemDialog(item, {"role": UPLOAD, "local_path": "C:/zdroj/x.ini"})
         dialogs.append(up)
-        assert up.source_hint() is None and up.local_path() == "C:/zdroj/x.ini"
+        assert up.hint is None and up.source_hint() is None and up.local_path() == "C:/zdroj/x.ini"
     finally:
         for d in dialogs:
             d.deleteLater()
@@ -190,5 +190,40 @@ def test_adopt_through_dialog_asks_for_confirmation(setup, monkeypatch):
         assert bob_app.template_link(bob_space, item_id, UPLOAD)["local_path"] == str(bob_source)
         assert dlg.items.item(0).text() == "Nastaveni – moje (vydavatel)"
         assert not dlg.btn_adopt.isEnabled()
+    finally:
+        dlg.deleteLater()
+
+
+def test_edit_dialog_unchanged_reference_path_is_not_written(setup):
+    from spm.gui.sharing_dialog import EditItemDialog
+    from spm.sharing import ShareItem
+    item = ShareItem("i1", "X", "", "file", "alice", "PC", "", 1, "D:/Sablony/x.ini")
+    dlg = EditItemDialog(item, None)
+    try:
+        assert dlg.source_hint() is None                                # beze změny
+        dlg.hint.setText("D:/Jinde/x.ini")
+        assert dlg.source_hint() == "D:/Jinde/x.ini"
+    finally:
+        dlg.deleteLater()
+
+
+def test_subscribe_dialog_appends_file_name_to_folder(setup, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from spm.gui.sharing_dialog import SubscribeDialog
+    from spm.sharing import ShareItem
+    _app, _mgr, tmp_path = setup
+    folder = tmp_path / "Plocha"
+    folder.mkdir()
+    item = ShareItem("i1", "X", "", "file", "alice", "PC", "", 1, "D:/Sablony/test.txt")
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    dlg = SubscribeDialog(item)
+    try:
+        dlg.path.setText(str(folder))
+        dlg._accept()
+        assert dlg.result() != dlg.DialogCode.Accepted                 # nejdřív jen doplní název
+        assert dlg.local_path() == str(folder / "test.txt")
+        dlg._accept()
+        assert dlg.result() == dlg.DialogCode.Accepted
     finally:
         dlg.deleteLater()

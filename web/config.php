@@ -11,14 +11,21 @@ if (!defined('SPM_WEB')) {
 }
 
 // --- aktuální verze aplikace (odpověď na hlášení – upozornění na aktualizaci) ---
-const SPM_LATEST_VERSION = '0.1.33';
-const SPM_DOWNLOAD_URL = 'https://spm.vopravil.cz/download/SPM-0.1.33.zip';
-const SPM_RELEASE_NOTES = "Sdílené šablony: úprava existující položky (Upravit… nebo dvojklik) – název, popis, "
-    . "referenční cesta pro nové odběratele a vlastní cesta, odkud se nahrává / kam se stahuje.\n"
-    . "Sdílené šablony: Zveřejňovat odtud… – nahrávat revize existující položky z jiného počítače "
-    . "(např. po ztrátě nastavení), s potvrzením a upozorněním na další vydavatele.\n"
-    . "Sdílené šablony: změněné vlastní šablony a novější odebírané se nabízejí už při otevření okna, "
-    . "ne až po jeho zavření.\n"
+const SPM_LATEST_VERSION = '0.1.34';
+const SPM_DOWNLOAD_URL = 'https://spm.vopravil.cz/download/SPM-0.1.34.zip';
+const SPM_RELEASE_NOTES = "Sdílené šablony – oprava: odběr šablony typu soubor do existující složky (např. "
+    . "na Plochu bez názvu souboru) složku nahradil a přesunul do Koše. Teď se odmítne, okno doplní "
+    . "název souboru a nechá cestu zkontrolovat.\n"
+    . "Sdílené šablony: před nahrazením existujícího souboru nebo neprázdné složky se aplikace zeptá; "
+    . "domovskou složku, Plochu, Dokumenty, kořen disku a jejich nadřazené složky nenahradí nikdy.\n"
+    . "Sdílené šablony: kontrola při otevření okna běží na pozadí (aplikace nezamrzne při pomalé síti), "
+    . "okno se otevře i při nedostupném prostoru nebo databázi z jiné verze; opravy úprav položek.\n"
+    . "Ve verzi 0.1.33: Sdílené šablony – úprava existující položky (Upravit… nebo dvojklik): název, "
+    . "popis, referenční cesta pro nové odběratele a vlastní cesta, odkud se nahrává / kam se stahuje.\n"
+    . "Ve verzi 0.1.33: Sdílené šablony – Zveřejňovat odtud…: nahrávat revize existující položky "
+    . "z jiného počítače (např. po ztrátě nastavení), s potvrzením a upozorněním na další vydavatele.\n"
+    . "Ve verzi 0.1.33: Sdílené šablony – změněné vlastní šablony a novější odebírané se nabízejí už při "
+    . "otevření okna, ne až po jeho zavření.\n"
     . "Ve verzi 0.1.32: Nová funkce Sdílené šablony – zveřejnění souboru nebo složky (např. šablony, "
     . "vzorové sestavy) v síťovém prostoru, ostatní si je mohou odebírat a dostávat upozornění na novou "
     . "revizi – nezávisle na záložkách projektů.\n"
