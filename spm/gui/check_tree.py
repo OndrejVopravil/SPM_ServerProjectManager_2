@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QItemSelectionModel, QPoint, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QImage, QPixmap
-from PySide6.QtWidgets import QHeaderView, QTreeWidget, QTreeWidgetItem, QWidget
+from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTreeWidget, QTreeWidgetItem, QWidget
 
 from . import icons, selection_style
 
@@ -76,13 +76,73 @@ class CheckTree(QTreeWidget):
         self._shell_icons = icons.shell_icons_available()
         if self._shell_icons:
             icons.loader().loaded.connect(self._on_icon)
+        # pohled (horní položka, aktuální a vybrané), který se po naplnění nepodařilo obnovit,
+        # protože položka v obsahu dočasně chyběla (neúplné načtení) – zkusí se při dalším
+        # naplnění; zapomene se, jakmile uživatel sám posune strom nebo změní aktuální položku
+        self._pending_view: dict | None = None
+        # rozbalení složek podle cest – přežije i prázdné nebo neúplné mezinačtení
+        self._expanded: dict[str, bool] = {}
+        self.verticalScrollBar().actionTriggered.connect(self._forget_pending_view)
+        self.currentItemChanged.connect(self._forget_pending_view)
+
+    # --- zachování pohledu při novém naplnění ------------------------------
+
+    def _forget_pending_view(self, *_args) -> None:
+        self._pending_view = None
+
+    def _capture_view(self) -> dict | None:
+        """Co uživatel ve stromu vidí: cesta horní viditelné položky, aktuální a vybrané
+        položky a vodorovný posun. Prázdný strom nemá co zachovat (None)."""
+        if self.topLevelItemCount() == 0:
+            return None
+        top = self.itemAt(QPoint(1, 1))
+        current = self.currentItem()
+        return {"top": top.data(0, PATH_ROLE) if top is not None else None,
+                "current": current.data(0, PATH_ROLE) if current is not None else None,
+                "selected": [item.data(0, PATH_ROLE) for item in self.selectedItems()],
+                "h": self.horizontalScrollBar().value()}
+
+    def _restore_view(self, view: dict) -> bool:
+        """Obnoví pohled podle cest. Vrací True, když se našla horní položka (jinak se strom
+        aspoň posune na její nejbližší existující nadřazenou složku)."""
+        by_path = {item.data(0, PATH_ROLE): item for item in all_items(self)}
+        current = by_path.get(view["current"])
+        if current is not None:
+            self.setCurrentItem(current, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+        for path in view["selected"]:
+            if path in by_path:
+                by_path[path].setSelected(True)
+        top_path = view["top"]
+        if top_path is None:
+            return True
+        top, exact = by_path.get(top_path), True
+        if top is None:  # položka (zatím) chybí – aspoň její nejbližší složka
+            exact = False
+            parts = top_path.rstrip("/").split("/")[:-1]
+            while parts and top is None:
+                top = by_path.get("/".join(parts) + "/")
+                parts.pop()
+        if top is not None:
+            self.scrollToItem(top, QAbstractItemView.ScrollHint.PositionAtTop)
+            self.horizontalScrollBar().setValue(view["h"])
+        return exact
 
     # --- naplnění --------------------------------------------------------
 
-    def set_entries(self, entries: list[TreeEntry], checked: set[str] = frozenset()) -> None:
+    def set_entries(self, entries: list[TreeEntry], checked: set[str] = frozenset(),
+                    keep_view: bool = True) -> None:
         # sbalené / rozbalené složky zůstanou po novém naplnění tak, jak je uživatel nechal
-        # (obnovení stromu stejného projektu); nové složky podle default_expanded
-        previous = {item.data(0, PATH_ROLE): item.isExpanded() for item in self._folder_items()}
+        # (obnovení stromu stejného projektu); nové složky podle default_expanded.
+        # keep_view: zachovat i posun, aktuální a vybrané položky (podle cest) – False při
+        # zobrazení jiného obsahu (jiný projekt), ten začíná nahoře
+        current = {item.data(0, PATH_ROLE): item.isExpanded() for item in self._folder_items()}
+        if keep_view:
+            view = self._pending_view or self._capture_view()
+            self._expanded.update(current)
+        else:
+            view = self._pending_view = None
+            self._expanded = {}
+        previous = self._expanded
         self.blockSignals(True)
         self.clear()
         self._items.clear()
@@ -156,6 +216,8 @@ class CheckTree(QTreeWidget):
         self.sortItems(0, Qt.SortOrder.AscendingOrder)
         for item in folders.values():
             item.setExpanded(previous.get(item.data(0, PATH_ROLE), self.default_expanded))
+        if view is not None:  # se zablokovanými signály – výběr se z pohledu okna nezměnil
+            self._pending_view = None if self._restore_view(view) else view
         self.blockSignals(False)
         if to_load:
             icons.loader().request(to_load)

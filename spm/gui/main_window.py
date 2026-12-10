@@ -69,7 +69,7 @@ from ..scripting.runtime import ScriptEnv, ScriptSession, clear_stale_marks, off
 from .comment_dialog import CommentDialog
 from .script_ui import GuiScriptUI
 from .scripts_dialog import ScriptsDialog
-from ..sharing import PendingDownload, PendingUpload, ShareError, ShareManager
+from ..sharing import FILE, PendingDownload, PendingUpload, ShareError, ShareManager
 from .sharing_dialog import SharingDialog
 from .. import archive, recycle, storage, usage
 from .. import messages as msgs_mod
@@ -3417,6 +3417,7 @@ class MainWindow(QMainWindow):
             self._sharing_check.start(self.sharing, SharingCheck.DOWNLOADS)
         elif mode == SharingCheck.DOWNLOADS:
             if result is not None and not self._closing:
+                self.sharing.save_follow_defaults()
                 self._set_share_downloads(result[2])
         else:
             self._on_sharing_checked(result)
@@ -3432,6 +3433,7 @@ class MainWindow(QMainWindow):
     def _on_sharing_checked(self, result) -> None:
         if self._closing or result is None:
             return
+        self.sharing.save_follow_defaults()  # sledování cesty u odběrů ze starší verze
         uploads, missing, downloads = result
         if missing:
             lines = "\n".join(f"„{m.item_name}“ ({m.space_name}): {m.source}" for m in missing)
@@ -3449,7 +3451,7 @@ class MainWindow(QMainWindow):
         if downloads:
             self.btn_share_update.setText(f"Aktualizace šablon ({len(downloads)})")
             self.btn_share_update.setToolTip(
-                "Novější verze k dispozici: " + ", ".join(d.item_name for d in downloads)
+                "Novější verze nebo nové umístění: " + ", ".join(d.item_name for d in downloads)
                 + " – klepnutím aktualizujete")
 
     def _offer_share_revision(self, pending: PendingUpload) -> None:
@@ -3470,10 +3472,17 @@ class MainWindow(QMainWindow):
         downloads = self._pending_downloads
         if not downloads:
             return
-        lines = "\n".join(f"„{d.item_name}“ ({d.space_name})" + (f" – {d.comment}" if d.comment else "")
-                          for d in downloads)
+        def line(d: PendingDownload) -> str:
+            text = f"„{d.item_name}“ ({d.space_name})"
+            if d.new_path:  # vydavatel šablonu přesunul – odběr se přesune za ním
+                what = ("existující soubor tam se přesune do Koše" if d.kind == FILE else
+                        "soubory šablony tam nahradí stejnojmenné (ty do Koše), ostatní zůstanou")
+                return (f"{text} – vydavatel ji přesunul:\n    z {d.local_path}\n    do {d.new_path}"
+                        f"\n    ({what}; na staré cestě šablona zůstane)")
+            return text + (f" – {d.comment}" if d.comment else "")
+        lines = "\n".join(line(d) for d in downloads)
         box = QMessageBox(QMessageBox.Icon.Information, "Aktualizace sdílených šablon",
-                          f"K dispozici je novější verze:\n\n{lines}", parent=self)
+                          f"K dispozici je novější verze nebo nové umístění:\n\n{lines}", parent=self)
         update = box.addButton("Aktualizovat", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("Připomenout později", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(update)

@@ -8,10 +8,12 @@ import sqlite3
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -50,9 +52,40 @@ from ..sharing import (
     format_exts,
     normalize_filter,
     parse_extensions,
+    same_path,
     split_exts,
 )
+from .tab_bar import is_dark
 from .timeline_style import date_time
+
+
+def role_color(widget: QWidget, role: str | None) -> QColor:
+    """Barva role položky v seznamu: zveřejňuji = zelená, odebírám = modrá, bez role = šedá –
+    čitelná, ne bledá jako zakázaná položka (podle světlého / tmavého vzhledu)."""
+    dark = is_dark(widget)
+    if role == UPLOAD:
+        return QColor("#3ee089" if dark else "#1e8a4c")
+    if role == DOWNLOAD:
+        return QColor("#2bb3ff" if dark else "#1f6fc0")
+    return QColor("#9a9a9a" if dark else "#6e6e6e")
+
+
+def role_icon(color: QColor, role: str | None, size: int = 16) -> QIcon:
+    """Šipka nahoru (zveřejňuji – nahrávám) / dolů (odebírám – stahuji); bez role prázdná
+    ikona stejné velikosti, aby názvy v seznamu lícovaly."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    if role in (UPLOAD, DOWNLOAD):
+        s = size / 16
+        up = [(8, 1), (14.5, 8), (10.5, 8), (10.5, 15), (5.5, 15), (5.5, 8), (1.5, 8)]
+        points = up if role == UPLOAD else [(x, 16 - y) for x, y in up]
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawPolygon(QPolygonF([QPointF(x * s, y * s) for x, y in points]))
+        painter.end()
+    return QIcon(pixmap)
 
 
 def file_target_fixed(parent: QWidget, edit: QLineEdit, item: ShareItem) -> bool:
@@ -194,41 +227,75 @@ class NewItemDialog(QDialog):
 
 
 class EditItemDialog(NewItemDialog):
-    """Úprava položky: název, popis a referenční cesta (výchozí návrh pro nové odběratele –
-    vidí všichni) a moje místní cesta – odkud se šablona nahrává, nebo kam se stahuje (jen
-    tento počítač). U zveřejňované je zdroj zároveň referenční cestou – jedno pole."""
+    """Úprava položky: název, popis a moje místní cesta – odkud se šablona nahrává, nebo kam se
+    stahuje (jen tento počítač). U zveřejňované je zdroj zároveň referenční cestou (mění ji jen
+    vydavatel); ostatním se referenční cesta jen ukáže. U odběru volba sledovat cestu
+    vydavatele."""
 
     def __init__(self, item: ShareItem, link: dict | None, parent: QWidget | None = None):
         source = Path(link["local_path"]) if link and link["role"] == UPLOAD else None
         super().__init__(f"Upravit – {item.name}", parent, kind=item.kind, source=source,
                          filter_mode=item.filter_mode, filter_exts=item.filter_exts)
-        self.resize(560, 440 if item.kind == FOLDER else 380)
+        self.resize(560, 460 if item.kind == FOLDER else 400)
         self.kind = item.kind
         self.role = link["role"] if link else None
         self.name.setText(item.name)
         self.description.setPlainText(item.description)
         what = "soubor" if item.kind == FILE else "složka"
         self.path: QLineEdit | None = None
-        self.hint: QLineEdit | None = None
-        self._orig_hint = item.source_hint
+        self.follow: QCheckBox | None = None
         self.item = item
-        if self.role != UPLOAD:
-            self.hint = self._path_row(
-                f"Referenční cesta ({what}) – výchozí návrh, kam si položku stáhnou noví odběratelé "
-                "(vidí všichni):", item.source_hint, must_exist=False)
         if self.role == UPLOAD:
             self.path = self._path_row(
                 f"Odkud se nahrává ({what} na tomto počítači) – změny v něm se nabídnou jako nová "
-                "revize; zároveň referenční cesta pro nové odběratele:", link["local_path"], must_exist=True)
-        elif self.role == DOWNLOAD:
+                "revize; zároveň referenční cesta pro odběratele. Při změně se odběratelům, kteří "
+                "mají šablonu na stejné cestě, nabídne přesun odběru:", link["local_path"], must_exist=True)
+            return
+        self._add_note(f"Referenční cesta (mění ji jen vydavatel): {item.source_hint or '–'}")
+        if self.role == DOWNLOAD:
             self.path = self._path_row(
                 f"Kam se stahuje ({what} na tomto počítači) – při změně se sem rovnou stáhne aktuální "
                 "revize:", link["local_path"], must_exist=False)
+            self.follow = QCheckBox("Sledovat cestu vydavatele – když šablonu přesune (např. do složky "
+                                    "nové verze programu), nabídne se přesun odběru")
+            # odběr ze starší verze (bez „follow“): výchozí – sleduje, má-li cestu vydavatele
+            self._link = link
+            self.follow.setChecked(link.get("follow", same_path(link["local_path"], item.source_hint)))
+            self._initial_follow = self.follow.isChecked()
+            self.layout().insertWidget(self.layout().count() - 1, self.follow)
+            self.path.textChanged.connect(self._update_follow)
+            self._update_follow()
         else:
-            note = QLabel("Tento počítač položku nezveřejňuje ani neodebírá – místní cesta se nastaví "
-                          "až tlačítkem Odebírat… nebo Zveřejňovat odtud….")
-            note.setWordWrap(True)
-            self.layout().insertWidget(self.layout().count() - 1, note)
+            self._add_note("Tento počítač položku nezveřejňuje ani neodebírá – místní cesta se nastaví "
+                           "až tlačítkem Odebírat… nebo Zveřejňovat odtud….")
+
+    def _add_note(self, text: str) -> None:
+        note = QLabel(text)
+        note.setWordWrap(True)
+        note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.layout().insertWidget(self.layout().count() - 1, note)
+
+    def _update_follow(self) -> None:
+        """Sledovat lze jen odběr na stejné cestě, jakou má vydavatel (nebo měl – odběr čekající
+        na přesun). Nově zadaná cesta vydavatele sledování zapne, jako v okně Odebírat."""
+        path = self.path.text().strip()
+        same = same_path(path, self.item.source_hint)
+        allowed = same or same_path(path, self._link.get("hint", ""))
+        if same and not self.follow.isEnabled():
+            self.follow.setChecked(True)
+        self.follow.setEnabled(allowed)
+        self.follow.setToolTip("" if allowed else "Jen když je cesta odběru shodná s referenční cestou "
+                                                  "vydavatele.")
+
+    def follow_value(self) -> bool | None:
+        """Sledovat cestu vydavatele (None = beze změny: volba tu není – nejde o odběr –, nebo ji
+        uživatel ani cestu nezměnil)."""
+        if self.follow is None:
+            return None
+        value = self.follow.isChecked() and self.follow.isEnabled()
+        if value == self._initial_follow and same_path(self.local_path(), self._link["local_path"]):
+            return None
+        return value
 
     def _path_row(self, text: str, value: str, must_exist: bool) -> QLineEdit:
         label = QLabel(text)
@@ -250,9 +317,6 @@ class EditItemDialog(NewItemDialog):
             path = QFileDialog.getExistingDirectory(self, self.windowTitle(), current)
         elif must_exist:
             path, _ = QFileDialog.getOpenFileName(self, self.windowTitle(), current)
-        elif edit is self.hint:  # jen návrh cesty – nic se nepřepisuje
-            path, _ = QFileDialog.getSaveFileName(self, self.windowTitle(), current,
-                                                  options=QFileDialog.Option.DontConfirmOverwrite)
         else:
             path, _ = QFileDialog.getSaveFileName(self, self.windowTitle(), current)
         if path:
@@ -271,13 +335,6 @@ class EditItemDialog(NewItemDialog):
 
     def local_path(self) -> str | None:
         return self.path.text().strip() if self.path is not None else None
-
-    def source_hint(self) -> str | None:
-        """Referenční cesta (None = beze změny: pole tu není – u zveřejňované ji určuje zdroj –
-        nebo ji uživatel nezměnil; pak se nepřepíše případná souběžná změna jinde)."""
-        if self.hint is None or self.hint.text().strip() == self._orig_hint.strip():
-            return None
-        return self.hint.text().strip()
 
 
 class SubscribeDialog(QDialog):
@@ -306,6 +363,10 @@ class SubscribeDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(self.path, 1)
         row.addWidget(browse)
+        self.follow_note = QLabel()
+        self.follow_note.setWordWrap(True)
+        self.path.textChanged.connect(self._update_follow_note)
+        self._update_follow_note()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Odebírat")
         buttons.accepted.connect(self._accept)
@@ -313,8 +374,17 @@ class SubscribeDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(hint)
         layout.addLayout(row)
+        layout.addWidget(self.follow_note)
         layout.addStretch()
         layout.addWidget(buttons)
+
+    def _update_follow_note(self) -> None:
+        if same_path(self.path.text().strip(), self.item.source_hint):
+            self.follow_note.setText("Stejná cesta jako u vydavatele – když šablonu přesune (např. do "
+                                     "složky nové verze programu), nabídne se přesun odběru.")
+        else:
+            self.follow_note.setText("Jiná cesta než u vydavatele – odběr zůstane na této cestě, i když "
+                                     "vydavatel šablonu přesune.")
 
     def _browse(self) -> None:
         if self.kind == FILE:
@@ -373,6 +443,12 @@ class SharingDialog(QDialog):
         self.items.currentItemChanged.connect(lambda *_: self.reload_details())
         self.items.itemDoubleClicked.connect(lambda *_: self.edit_item())
         ilay.addWidget(self.items, 1)
+        up, down, none = (role_color(self, r).name() for r in (UPLOAD, DOWNLOAD, None))
+        self.items_legend = QLabel(
+            f'<span style="color:{up}"><b>↑</b> zveřejňuji</span> &nbsp; '
+            f'<span style="color:{down}"><b>↓</b> odebírám</span> &nbsp; '
+            f'<span style="color:{none}">šedě – jen k dispozici</span>')
+        ilay.addWidget(self.items_legend)
         row = QHBoxLayout()
         btn_add_file = QPushButton("Přidat soubor…")
         btn_add_file.clicked.connect(lambda: self.add_item(FILE))
@@ -520,10 +596,19 @@ class SharingDialog(QDialog):
         for it in self.manager.list_items(space_id):
             link = self.manager.app_settings.template_link(space_id, it.item_id, UPLOAD) \
                 or self.manager.app_settings.template_link(space_id, it.item_id, DOWNLOAD)
+            role = link["role"] if link else None
             # trvalý štítek role (ne průběh akce) – proto podstatné jméno, ne 1. osoba slovesa
-            role = {"upload": " – moje (vydavatel)", "download": " – cizí (odběr)"}.get(
-                link["role"] if link else "", "")
-            item = QListWidgetItem(it.name + role)
+            label = {UPLOAD: " – moje (vydavatel)", DOWNLOAD: " – cizí (odběr)"}.get(role, "")
+            color = role_color(self, role)
+            item = QListWidgetItem(role_icon(color, role), it.name + label)
+            item.setForeground(color)
+            item.setToolTip({
+                UPLOAD: f"Zveřejňuji z tohoto počítače – změny se nahrávají jako nové revize.\n"
+                        f"Zdroj: {link['local_path'] if link else ''}",
+                DOWNLOAD: f"Odebírám – nové revize se stahují do:\n{link['local_path'] if link else ''}"
+                          + ("\nSleduje cestu vydavatele – když šablonu přesune, nabídne se přesun odběru."
+                             if link and link.get("follow") else ""),
+            }.get(role, "Tento počítač s položkou nic nedělá – lze ji odebírat (Odebírat…)."))
             item.setData(Qt.ItemDataRole.UserRole, it.item_id)
             self.items.addItem(item)
         for i in range(self.items.count()):
@@ -588,17 +673,19 @@ class SharingDialog(QDialog):
         mode, exts = new_filter if new_filter is not None else (None, "")
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)  # u odběru se stahuje
         error = None
-        args = (space_id, item.item_id, name, description, Path(path) if path else None, dlg.source_hint())
+        args = (space_id, item.item_id, name, description, Path(path) if path else None)
         try:
             try:
-                self.manager.edit_item(*args, filter_mode=mode, filter_exts=exts)
+                self.manager.edit_item(*args, filter_mode=mode, filter_exts=exts,
+                                       follow=dlg.follow_value())
             except TargetExistsError as e:
                 QApplication.restoreOverrideCursor()
                 replace = confirm_replace(self, e)
                 QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
                 if not replace:
                     return  # finally obnoví kurzor
-                self.manager.edit_item(*args, replace=True, filter_mode=mode, filter_exts=exts)
+                self.manager.edit_item(*args, replace=True, filter_mode=mode, filter_exts=exts,
+                                       follow=dlg.follow_value())
         except (ShareError, OSError, sqlite3.Error) as e:
             error = str(e)
         finally:
@@ -647,7 +734,11 @@ class SharingDialog(QDialog):
                 "položka přestane nabízet; vaše vlastní odběry/zveřejnění k ní se zruší.") \
                 != QMessageBox.StandardButton.Yes:
             return
-        self.manager.delete_item(space_id, item.item_id)
+        try:
+            self.manager.delete_item(space_id, item.item_id)
+        except (ShareError, OSError, sqlite3.Error) as e:
+            QMessageBox.critical(self, "Smazat položku", str(e))
+            return
         self.reload_items()
 
     # --- detail, odběr -------------------------------------------------------------------
@@ -694,6 +785,10 @@ class SharingDialog(QDialog):
                      date_time(sub.synced_at) if sub.synced_at else ""]
             for c, v in enumerate(values):
                 self.subscribers.setItem(r, c, QTableWidgetItem(v))
+            role_cell = self.subscribers.item(r, 1)  # stejná šipka a barva jako v seznamu položek
+            color = role_color(self, sub.role)
+            role_cell.setIcon(role_icon(color, sub.role))
+            role_cell.setForeground(color)
         self.subscribers.resizeColumnsToContents()
 
     def subscribe_item(self) -> None:
@@ -714,7 +809,7 @@ class SharingDialog(QDialog):
         except (ShareError, OSError, sqlite3.Error) as e:
             QMessageBox.critical(self, "Odebírat", str(e))
             return
-        self.reload_details()
+        self.reload_items(select=item.item_id)  # štítek a šipka role v seznamu, ne jen detail
 
     def unsubscribe_item(self) -> None:
         space_id, item = self._selected()
@@ -724,8 +819,12 @@ class SharingDialog(QDialog):
                                 "kopie zůstane, jen se dál nebude nabízet aktualizace.") \
                 != QMessageBox.StandardButton.Yes:
             return
-        self.manager.unsubscribe(space_id, item.item_id)
-        self.reload_details()
+        try:
+            self.manager.unsubscribe(space_id, item.item_id)
+        except (ShareError, OSError, sqlite3.Error) as e:
+            QMessageBox.critical(self, "Zrušit odběr", str(e))
+            return
+        self.reload_items(select=item.item_id)
 
     def adopt_item(self) -> None:
         """Zveřejňovat existující položku z tohoto počítače – po výběru zdroje a potvrzení."""
@@ -741,15 +840,18 @@ class SharingDialog(QDialog):
             return
         source = os.path.normpath(source)
         try:
-            if not self._confirm_adopt(space_id, item, source):
+            ok, update_hint = self._confirm_adopt(space_id, item, source)
+            if not ok:
                 return
-            self.manager.adopt_upload(space_id, item.item_id, Path(source))
+            self.manager.adopt_upload(space_id, item.item_id, Path(source), update_hint=update_hint)
         except (ShareError, OSError, sqlite3.Error) as e:
             QMessageBox.critical(self, "Zveřejňovat odtud", str(e))
             return
         self.reload_items(select=item.item_id)
 
-    def _confirm_adopt(self, space_id: str, item: ShareItem, source: str) -> bool:
+    def _confirm_adopt(self, space_id: str, item: ShareItem, source: str) -> tuple[bool, bool]:
+        """(zveřejňovat, změnit referenční cestu). Liší-li se zdroj od referenční cesty, zeptá se
+        zaškrtávátkem – její změna nabídne odběratelům na stejné cestě přesun odběru."""
         others = [s.label for s in self.manager.subscribers(space_id, item.item_id)
                   if s.role == UPLOAD and not s.is_mine(self.manager.user, self.manager.pc)]
         subscribed = self.manager.app_settings.template_link(space_id, item.item_id, DOWNLOAD) is not None
@@ -757,8 +859,10 @@ class SharingDialog(QDialog):
             "Změny v tomto zdroji se budou nahrávat jako nové revize – dostanou je všichni odběratelé.",
             f"Liší-li se zdroj od poslední revize ({item.current_revision}), nabídne se jeho nahrání "
             "při příští kontrole (otevření tohoto okna nebo spuštění SPM).",
-            "Referenční cesta pro nové odběratele se změní na tento zdroj.",
         ]
+        hint_differs = bool(item.source_hint) and not same_path(source, item.source_hint)
+        if not hint_differs:
+            points.append("Referenční cesta pro nové odběratele bude tento zdroj.")
         if others:
             points.append("Položku už zveřejňuje: " + ", ".join(others)
                           + " – revize nahrané odtud i odtamtud se budou navzájem přepisovat.")
@@ -767,11 +871,18 @@ class SharingDialog(QDialog):
         box = QMessageBox(QMessageBox.Icon.Warning, "Zveřejňovat odtud",
                           f"Opravdu zveřejňovat „{item.name}“ z tohoto počítače?\n\nZdroj: {source}\n\n"
                           + "\n".join(f"• {p}" for p in points), parent=self)
+        change_hint = None
+        if hint_differs:
+            change_hint = QCheckBox(f"Změnit referenční cestu ({item.source_hint}) na tento zdroj – "
+                                    "odběratelům, kteří mají šablonu na referenční cestě, se nabídne "
+                                    "přesun odběru")
+            change_hint.setChecked(not others)  # při více vydavatelích by se přesouvali tam a zpět
+            box.setCheckBox(change_hint)
         yes = box.addButton("Zveřejňovat odtud", QMessageBox.ButtonRole.AcceptRole)
         cancel = box.addButton("Zrušit", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(cancel)
         box.exec()
-        return box.clickedButton() is yes
+        return box.clickedButton() is yes, change_hint is None or change_hint.isChecked()
 
     def open_location(self) -> None:
         space_id, item = self._selected()

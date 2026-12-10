@@ -448,3 +448,23 @@ def test_expand_active_folders(panel, env, tmp_path):
     other.expand_active()
     assert sorted(i.text(0) for i in other.tree._folder_items() if i.isExpanded()) == ["elektrody", "sestava"]
     other.deleteLater()
+
+
+def test_project_briefly_deselected_keeps_tree_view(panel, monkeypatch):
+    """Projekt při obnovení seznamu na chvíli chyběl (show_project(None)) – po návratu si strom
+    zachová pohled (nevrátí se nahoru); jiný projekt začíná nahoře."""
+    from conftest import settle_panel
+    calls = []
+    original = panel.tree.set_entries
+    monkeypatch.setattr(panel.tree, "set_entries",
+                        lambda entries, checked=frozenset(), keep_view=True:
+                        calls.append(keep_view) or original(entries, checked, keep_view))
+    status = panel.pm.project_status("Forma")
+    panel.show_project(None)
+    panel.show_project(status)
+    assert calls[0] is True
+    panel._last_shown = ("Jiny", False, panel.pm)                       # naposledy jiný projekt
+    panel.show_project(None)
+    panel.show_project(status)
+    assert calls[-1] is False
+    settle_panel(panel)

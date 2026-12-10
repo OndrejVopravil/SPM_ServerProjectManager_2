@@ -87,9 +87,13 @@ Další chování:
   disku od poslední revize změnil, a může nahrát novou (s popisem). Kdo ji odebírá (download),
   dostane upozornění na novější revizi (Aktualizovat / Připomenout později); místní cesta je
   soukromá věc každého počítače, v síťové databázi prostoru (`.spm_sdilet/sdilet.db`) je jen kdo
-  co má jako odběr a jestli má aktuální revizi. Položku lze upravit (název, popis, referenční
-  cesta pro nové odběratele, vlastní místní cesta) a přes „Zveřejňovat odtud…“ k ní nahrávat
-  revize i z jiného počítače (po potvrzení). U složky lze zvolit, které soubory se sdílejí:
+  co má jako odběr a jestli má aktuální revizi. Položku lze upravit (název, popis, vlastní
+  místní cesta) a přes „Zveřejňovat odtud…“ k ní nahrávat revize i z jiného počítače (po
+  potvrzení). Referenční cestu (návrh pro odběratele) určuje zdroj vydavatele a mění ji jen on.
+  Kdo odebírá na stejné absolutní cestě jako vydavatel, sleduje ji: když vydavatel zdroj přesune
+  (např. `…\Cimatron\2026.0\…` → `…\2027.0\…`), nabídne se mu přesun odběru spolu
+  s aktualizacemi – až na novém místě existuje nadřazená složka (nová verze je nainstalovaná);
+  soubory na novém místě jdou do Koše, na staré cestě zůstanou. Sledování lze vypnout v Upravit…. U složky lze zvolit, které soubory se sdílejí:
   všechny, všechny kromě vybraných přípon, nebo jen vybrané přípony (např. `pdf; ini`);
   systémové soubory (desktop.ini, Thumbs.db, `~$…`, `*.tmp`) se nesdílejí nikdy. Do cílové
   složky odběratele se revize slučuje – přepíší se jen soubory šablony, odstraní (do Koše)

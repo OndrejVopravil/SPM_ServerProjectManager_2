@@ -246,8 +246,8 @@ def test_edit_deleted_item_fails(space, tmp_path):
         mgr.edit_item(space_id, item_id, "   ", "")
 
 
-def test_edit_reference_path_without_own_role(space, tmp_path):
-    """Referenční cestu (návrh pro nové odběratele) lze změnit i bez vlastní role u položky."""
+def test_reference_path_only_by_publisher(space, tmp_path):
+    """Referenční cestu mění jen vydavatel (změnou zdroje) – jinak by přesouvala odběratele."""
     source = tmp_path / "zdroj.ini"
     write(source, "v1")
     alice_app, alice = manager(tmp_path, "alice")
@@ -255,12 +255,14 @@ def test_edit_reference_path_without_own_role(space, tmp_path):
     carol_app, carol = manager(tmp_path, "carol")
     carol_space = carol_app.add_share_space("Šablony", str(space))
 
-    carol.edit_item(carol_space, item_id, "X", "", source_hint="  D:/Sablony/x.ini ")
-
-    assert carol.list_items(carol_space)[0].source_hint == "D:/Sablony/x.ini"
-    assert carol_app.template_links == []                               # žádná role nevznikla
-    carol.edit_item(carol_space, item_id, "X", "")                      # None = referenční beze změny
-    assert carol.list_items(carol_space)[0].source_hint == "D:/Sablony/x.ini"
+    with pytest.raises(ShareError, match="jen vydavatel"):
+        carol.edit_item(carol_space, item_id, "X", "", source_hint="D:/Sablony/x.ini")
+    carol.subscribe(carol_space, item_id, tmp_path / "carol" / "x.ini")
+    with pytest.raises(ShareError, match="jen vydavatel"):                # ani odběratel
+        carol.edit_item(carol_space, item_id, "X", "", source_hint="D:/Sablony/x.ini")
+    assert carol.list_items(carol_space)[0].source_hint == str(source)
+    carol.edit_item(carol_space, item_id, "Y", "")                      # None = beze změny – lze
+    assert carol.list_items(carol_space)[0].name == "Y"
 
 
 # --- zveřejňovat z tohoto počítače -----------------------------------------------------------
@@ -563,3 +565,139 @@ def test_database_version_1_is_migrated(space, tmp_path):
     with ShareDB.for_space(space) as db:
         assert db.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] \
             == str(SCHEMA_VERSION)
+
+
+# --- sledování cesty vydavatele (např. nová verze Cimatronu) -----------------------------------
+
+def _versioned(tmp_path, version: str, text: str = "v1") -> Path:
+    path = tmp_path / "ProgramData" / "Cimatron" / version / "Data" / "Resource" / "BOM_Template.csv"
+    write(path, text)
+    return path
+
+
+def _follow_setup(space, tmp_path):
+    """Alice zveřejňuje z 2026.0, Bob odebírá na stejné cestě (sleduje vydavatele)."""
+    old = _versioned(tmp_path, "2026.0")
+    alice_app, alice = manager(tmp_path, "alice")
+    space_id = alice_app.add_share_space("Šablony", str(space))
+    item_id = alice.create_item(space_id, old, FILE, "BOM", "")
+    old.unlink()                        # testy běží na jednom disku – Bob si soubor stáhne sám
+    bob_app, bob = manager(tmp_path, "bob")
+    bob_space = bob_app.add_share_space("Šablony", str(space))
+    bob.subscribe(bob_space, item_id, old)
+    return old, (alice_app, alice, space_id), (bob_app, bob, bob_space), item_id
+
+
+def test_subscriber_follows_publisher_move(space, tmp_path):
+    old, (_a_app, alice, space_id), (bob_app, bob, bob_space), item_id = _follow_setup(space, tmp_path)
+    link = bob_app.template_link(bob_space, item_id, DOWNLOAD)
+    assert link["follow"] is True and link["hint"] == str(old)
+    assert bob.pending_downloads() == []
+
+    new = _versioned(tmp_path, "2027.0")                                # nová verze nainstalovaná
+    alice.edit_item(space_id, item_id, "BOM", "", new)                  # vydavatel přepnul zdroj
+    new.unlink()                                                        # (jeden disk – viz výše)
+
+    (pending,) = bob.pending_downloads()
+    assert pending.new_path == str(new) and pending.local_path == str(old)
+    bob.apply_download(pending)
+    link = bob_app.template_link(bob_space, item_id, DOWNLOAD)
+    assert link["local_path"] == str(new) and link["follow"] is True and link["hint"] == str(new)
+    assert old.is_file()                                                # stará cesta zůstane
+    assert bob.pending_downloads() == []
+
+
+def test_move_waits_until_new_location_exists(space, tmp_path):
+    old, (_a_app, alice, space_id), (bob_app, bob, bob_space), item_id = _follow_setup(space, tmp_path)
+    new = tmp_path / "ProgramData" / "Cimatron" / "2027.0" / "Data" / "Resource" / "BOM_Template.csv"
+    with alice._write(space) as db:                                    # u vydavatele už je 2027
+        db.set_source_hint(item_id, str(new))
+
+    assert bob.pending_downloads() == []                                # Bob 2027 ještě nemá
+    new.parent.mkdir(parents=True)                                      # nainstaloval
+    (pending,) = bob.pending_downloads()
+    assert pending.new_path == str(new)
+
+
+def test_new_revision_before_move_is_ready_goes_to_old_path(space, tmp_path):
+    old, (_a_app, alice, space_id), (_b_app, bob, _b_space), item_id = _follow_setup(space, tmp_path)
+    write(old, "v2")
+    (upload,), _ = alice.pending_uploads()
+    alice.commit_revision(upload, "")
+    with alice._write(space) as db:
+        db.set_source_hint(item_id, str(tmp_path / "nikde" / "BOM_Template.csv"))
+    (pending,) = bob.pending_downloads()
+    assert pending.new_path == ""                                       # normální aktualizace
+
+
+def test_different_path_or_disabled_follow_does_not_move(space, tmp_path):
+    old, (_a_app, alice, space_id), (bob_app, bob, bob_space), item_id = _follow_setup(space, tmp_path)
+    carol_app, carol = manager(tmp_path, "carol")
+    carol_space = carol_app.add_share_space("Šablony", str(space))
+    carol.subscribe(carol_space, item_id, tmp_path / "carol" / "BOM_Template.csv")
+    assert carol_app.template_link(carol_space, item_id, DOWNLOAD)["follow"] is False
+    bob.edit_item(bob_space, item_id, "BOM", "", old, follow=False)     # Bob sledování vypnul
+    assert bob_app.template_link(bob_space, item_id, DOWNLOAD)["follow"] is False
+
+    new = _versioned(tmp_path, "2027.0")
+    alice.edit_item(space_id, item_id, "BOM", "", new)
+    assert bob.pending_downloads() == [] and carol.pending_downloads() == []
+
+
+def test_follow_cannot_be_enabled_on_other_path(space, tmp_path):
+    _old, _alice, (bob_app, bob, bob_space), item_id = _follow_setup(space, tmp_path)
+    other = tmp_path / "bob" / "BOM_Template.csv"
+    bob.edit_item(bob_space, item_id, "BOM", "", other, follow=True)
+    assert bob_app.template_link(bob_space, item_id, DOWNLOAD)["follow"] is False
+
+
+def test_subscription_from_older_version_gets_follow_default(space, tmp_path):
+    """Odběr založený starší verzí SPM (bez follow/hint) sleduje, má-li stejnou cestu; kontrola
+    (i na pozadí) nastavení nemění, zapíše ho až save_follow_defaults."""
+    old, (_a_app, alice, space_id), (bob_app, bob, bob_space), item_id = _follow_setup(space, tmp_path)
+    link = bob_app.template_link(bob_space, item_id, DOWNLOAD)
+    del link["follow"], link["hint"]
+
+    assert bob.pending_downloads() == []
+    assert "follow" not in bob_app.template_link(bob_space, item_id, DOWNLOAD)
+    bob.save_follow_defaults()
+    link = bob_app.template_link(bob_space, item_id, DOWNLOAD)
+    assert link["follow"] is True and link["hint"] == str(old)
+
+    alice.edit_item(space_id, item_id, "BOM", "", _versioned(tmp_path, "2027.0"))
+    (pending,) = bob.pending_downloads()
+    assert pending.new_path
+
+
+def test_adopt_upload_can_keep_reference_path(space, tmp_path):
+    old, _alice, _bob, item_id = _follow_setup(space, tmp_path)
+    carol_app, carol = manager(tmp_path, "carol")
+    carol_space = carol_app.add_share_space("Šablony", str(space))
+    carol_source = tmp_path / "carol" / "BOM_Template.csv"
+    write(carol_source, "v1")
+    carol.adopt_upload(carol_space, item_id, carol_source, update_hint=False)
+    assert carol.list_items(carol_space)[0].source_hint == str(old)
+
+
+def test_edit_while_waiting_for_move_keeps_following(space, tmp_path):
+    old, (_a_app, alice, space_id), (bob_app, bob, bob_space), item_id = _follow_setup(space, tmp_path)
+    new = tmp_path / "ProgramData" / "Cimatron" / "2027.0" / "Data" / "Resource" / "BOM_Template.csv"
+    with alice._write(space) as db:
+        db.set_source_hint(item_id, str(new))
+    bob.edit_item(bob_space, item_id, "BOM nový", "", old, follow=True)    # přejmenování
+    link = bob_app.template_link(bob_space, item_id, DOWNLOAD)
+    assert link["follow"] is True and link["hint"] == str(old)
+    new.parent.mkdir(parents=True)
+    (pending,) = bob.pending_downloads()
+    assert pending.new_path == str(new)
+
+
+def test_failed_move_tells_how_to_stop_it(space, tmp_path):
+    _old, (_a_app, alice, space_id), (_b_app, bob, _b_space), item_id = _follow_setup(space, tmp_path)
+    new = tmp_path / "ProgramData" / "Cimatron" / "2027.0" / "BOM_Template.csv"
+    new.mkdir(parents=True)                                             # u Boba je tam složka
+    with alice._write(space) as db:
+        db.set_source_hint(item_id, str(new))
+    (pending,) = bob.pending_downloads()
+    with pytest.raises(ShareError, match="Sledovat cestu vydavatele"):
+        bob.apply_download(pending)

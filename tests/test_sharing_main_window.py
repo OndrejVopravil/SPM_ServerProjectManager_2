@@ -134,6 +134,40 @@ def test_download_button_shows_and_applies_update(window, monkeypatch):
     assert w.btn_share_update.isHidden()
 
 
+def test_publisher_move_is_offered_and_applied(window, monkeypatch):
+    """Vydavatel přepnul zdroj na novou verzi programu – odběr na stejné cestě se přesune."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from spm.config import AppSettings, Settings
+    from spm.sharing import DOWNLOAD, FILE, ShareManager
+    w, tmp_path = window
+    space = tmp_path / "sdileni"
+    owner_app = AppSettings.from_settings(Settings(local_root=str(tmp_path / "owner")), name="W")
+    owner = ShareManager(owner_app, user="alice", pc="PC-alice")
+    old = tmp_path / "Cimatron" / "2026.0" / "BOM.csv"
+    write(old, "v1")
+    owner_space_id = owner_app.add_share_space("Šablony", str(space))
+    item_id = owner.create_item(owner_space_id, old, FILE, "BOM", "")
+    old.unlink()                        # test běží na jednom disku – odběratel si soubor stáhne sám
+    my_space_id = w.app_settings.add_share_space("Šablony", str(space))
+    w.sharing.subscribe(my_space_id, item_id, old)
+    new = tmp_path / "Cimatron" / "2027.0" / "BOM.csv"
+    write(new, "v1")
+    owner.edit_item(owner_space_id, item_id, "BOM", "", new)
+    new.unlink()
+
+    w._on_sharing_checked(([], [], w.sharing.pending_downloads()))
+    assert not w.btn_share_update.isHidden()
+    texts = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: texts.append(self.text()) or 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton",
+                        lambda self: next(b for b in self.buttons() if b.text() == "Aktualizovat"))
+    w.show_share_updates()
+    assert "přesunul" in texts[0] and str(new) in texts[0] and "Koše" in texts[0]
+    assert w.app_settings.template_link(my_space_id, item_id, DOWNLOAD)["local_path"] == str(new)
+    assert old.is_file() and w.btn_share_update.isHidden()
+
+
 def test_remind_later_keeps_update_pending(window, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 

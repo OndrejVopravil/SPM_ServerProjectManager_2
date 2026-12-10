@@ -173,6 +173,9 @@ class ProjectPanel(QWidget):
         self._select_pending = ""   # soubor k označení po načtení stromu
         self.empty_folders: list[str] = []  # prázdné složky místní kopie
         self._thread: EntriesThread | None = None
+        # naposledy zobrazený projekt (název, jen místně, správce) – i přes dočasné show_project(None),
+        # např. když projekt při obnovení seznamu na chvíli chyběl; strom pak zachová pohled
+        self._last_shown: tuple | None = None
         self._again = False
         self._closed = False  # okno se zavírá – výsledky z pozadí už nezobrazovat
         # popis zdroje zrcadla (cesta zdrojového projektu -> např. název záložky)
@@ -294,10 +297,13 @@ class ProjectPanel(QWidget):
                            else f"<b>Stav projektu {project.name}</b>")
         self.only_locked.setVisible(not project.local_only)
         self.tree.setColumnHidden(1, project.local_only)  # „Drží“ u místní složky nedává smysl
+        shown = (project.name, project.local_only, self.pm)
         if not same:
             self.entries = []
-            self.tree.set_entries([])
+            # jiný projekt začíná nahoře; tentýž (jen na chvíli nevybraný) si pohled zachová
+            self.tree.set_entries([], keep_view=shown == self._last_shown)
             self.summary.setText("Načítám…")
+        self._last_shown = shown
         self.reload()
 
     def reload(self) -> None:

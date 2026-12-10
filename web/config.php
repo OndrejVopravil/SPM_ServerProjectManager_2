@@ -11,15 +11,26 @@ if (!defined('SPM_WEB')) {
 }
 
 // --- aktuální verze aplikace (odpověď na hlášení – upozornění na aktualizaci) ---
-const SPM_LATEST_VERSION = '0.1.35';
-const SPM_DOWNLOAD_URL = 'https://spm.vopravil.cz/download/SPM-0.1.35.zip';
-const SPM_RELEASE_NOTES = "Sdílené šablony: u složky lze zvolit, které soubory se sdílejí – všechny, všechny "
+const SPM_LATEST_VERSION = '0.1.36';
+const SPM_DOWNLOAD_URL = 'https://spm.vopravil.cz/download/SPM-0.1.36.zip';
+const SPM_RELEASE_NOTES = "Sdílené šablony: odběr na stejné cestě jako u vydavatele sleduje jeho cestu – když "
+    . "vydavatel šablonu přesune (např. do složky nové verze Cimatronu), nabídne se přesun odběru spolu "
+    . "s aktualizacemi, jakmile je nová verze nainstalovaná. Na staré cestě šablona zůstane; sledování "
+    . "lze vypnout v Upravit….\n"
+    . "Sdílené šablony: referenční cestu mění jen vydavatel; Zveřejňovat odtud… s jinou cestou se zeptá, "
+    . "zda ji změnit.\n"
+    . "Sdílené šablony: seznam položek odlišuje šipkou a barvou, co zveřejňuji (nahoru), co odebírám "
+    . "(dolů) a s čím nic nedělám; popisek (odběr) se po přihlášení odběru hned obnoví.\n"
+    . "Oprava: dlouhý rozbalený strom souborů projektu po návratu do aplikace (obnovení seznamu) "
+    . "občas skočil úplně nahoru – teď zůstane na místě i s výběrem a rozbalením složek.\n"
+    . "Ve verzi 0.1.35: Sdílené šablony – u složky lze zvolit, které soubory se sdílejí – všechny, všechny "
     . "kromě vybraných přípon, nebo jen vybrané přípony (např. pdf; ini), s náhledem počtu souborů. "
-    . "Systémové soubory (desktop.ini, Thumbs.db, ~$…, *.tmp) se nesdílejí nikdy.\n"
-    . "Sdílené šablony: aktualizace složky u odběratele se slučuje – přepíší se jen soubory šablony, "
-    . "do Koše jdou jen ty, které ze šablony zmizely; vlastní soubory odběratele ve složce zůstanou.\n"
-    . "Pozor: databáze sdíleného prostoru je v nové verzi – aktualizujte SPM na všech počítačích, které "
-    . "sdílené šablony používají (starší verze prostor přeskočí).\n"
+    . "Systémové soubory (desktop.ini, Thumbs.db, ~\$…, *.tmp) se nesdílejí nikdy.\n"
+    . "Ve verzi 0.1.35: Sdílené šablony – aktualizace složky u odběratele se slučuje – přepíší se jen "
+    . "soubory šablony, do Koše jdou jen ty, které ze šablony zmizely; vlastní soubory odběratele ve "
+    . "složce zůstanou.\n"
+    . "Ve verzi 0.1.35: databáze sdíleného prostoru je v nové verzi – aktualizujte SPM na všech "
+    . "počítačích, které sdílené šablony používají (starší verze prostor přeskočí).\n"
     . "Ve verzi 0.1.34: Sdílené šablony – oprava: odběr šablony typu soubor do existující složky (např. "
     . "na Plochu bez názvu souboru) složku nahradil a přesunul do Koše. Teď se odmítne, okno doplní "
     . "název souboru a nechá cestu zkontrolovat.\n"

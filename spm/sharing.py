@@ -22,6 +22,12 @@ vybraných přípon, nebo jen vybrané přípony. Filtr platí pro hash (kontrol
 revize. U odběratele se revize složky do cílové složky SLUČUJE (_merge_folder): přepíší se jen
 soubory šablony, smažou (do Koše) jen ty, které byly v předchozí stažené revizi a v nové už
 nejsou; ostatní soubory odběratele ve složce zůstanou.
+
+Sledování cesty vydavatele: má-li odběratel šablonu na stejné absolutní cestě jako vydavatel
+(items.source_hint – referenční cestu mění jen vydavatel), zapamatuje si to v místním odkazu
+(template_links: follow, hint). Když vydavatel zdroj přesune (např. Cimatron 2026.0 -> 2027.0),
+nabídne se odběrateli přesun odběru na novou cestu – jakmile na ní existuje nadřazená složka
+(nová verze je nainstalovaná). Na staré cestě soubor zůstane.
 """
 
 from __future__ import annotations
@@ -594,6 +600,22 @@ def check_download_target(target: Path, kind: str, replace: bool = False, member
             "složce zůstanou.")
 
 
+def same_path(a, b) -> bool:
+    """Jsou to tytéž absolutní cesty (velikost písmen, lomítka, koncové lomítko)?"""
+    return bool(a) and bool(b) and _same_path_key(a) == _same_path_key(b)
+
+
+def followed_move(link: dict, item: ShareItem) -> tuple[str, bool]:
+    """Sleduje-li můj odběr cestu vydavatele a ten šablonu přesunul: (nová cesta, připraveno =
+    na novém místě existuje nadřazená složka – nová verze programu je nainstalovaná).
+    Jinak ("", False)."""
+    hint = item.source_hint
+    if not link.get("follow") or not hint or same_path(hint, link.get("hint", "")) \
+            or same_path(hint, link["local_path"]):
+        return "", False
+    return hint, Path(hint).parent.is_dir()
+
+
 def _same_path_key(path) -> str:
     """Klíč pro porovnání cest (velikost písmen, lomítka, koncové lomítko, „.“ a „..“)."""
     return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
@@ -625,7 +647,8 @@ class MissingSource:
 
 @dataclass(frozen=True)
 class PendingDownload:
-    """Odebíraná položka (role download), u které je na síti novější revize, než mám staženou."""
+    """Odebíraná položka (role download), u které je na síti novější revize, než mám staženou,
+    nebo kterou vydavatel přesunul a můj odběr jeho cestu sleduje (new_path)."""
     space_id: str
     space_name: str
     item_id: str
@@ -635,6 +658,7 @@ class PendingDownload:
     local_revision: int
     server_revision: int
     comment: str          # komentář nejnovější revize (do upozornění)
+    new_path: str = ""    # vydavatel šablonu přesunul – stáhnout sem a odběr přepnout ("" = ne)
 
 
 class ShareManager:
@@ -648,6 +672,10 @@ class ShareManager:
         self.user = user or current_user()
         self.pc = pc or current_pc()
         self._full_name: str | None = None
+        # sledování cesty u odběrů ze starší verze SPM: {id odkazu: (sledovat, referenční cesta)};
+        # zjistí je pending_downloads (i na pozadí), do nastavení je zapíše hlavní vlákno
+        # (save_follow_defaults)
+        self._follow_defaults: dict[str, tuple[bool, str]] = {}
 
     @property
     def display_name(self) -> str:
@@ -738,11 +766,14 @@ class ShareManager:
 
     def edit_item(self, space_id: str, item_id: str, name: str, description: str,
                   local_path: Path | None = None, source_hint: str | None = None,
-                  replace: bool = False, filter_mode: str | None = None, filter_exts: str = "") -> None:
+                  replace: bool = False, filter_mode: str | None = None, filter_exts: str = "",
+                  follow: bool | None = None) -> None:
         """Úprava položky: název, popis a referenční cesta source_hint (síťová databáze – uvidí
-        všichni; None = beze změny) a moje místní cesta (jen tento počítač). Nový zdroj
-        zveřejňované šablony se s poslední revizí porovná při příští kontrole a stane se i
-        referenční cestou; do nové cesty odebírané se rovnou stáhne aktuální revize."""
+        všichni; None = beze změny; mění ji jen vydavatel) a moje místní cesta (jen tento
+        počítač). Nový zdroj zveřejňované šablony se s poslední revizí porovná při příští
+        kontrole a stane se i referenční cestou (odběratelům, kteří ji sledují, se nabídne
+        přesun); do nové cesty odebírané se rovnou stáhne aktuální revize.
+        follow: u odběru sledovat cestu vydavatele (None = beze změny)."""
         name = name.strip()
         if not name:
             raise ShareError("Zadejte název šablony.")
@@ -751,6 +782,9 @@ class ShareManager:
         upload = self.app_settings.template_link(space_id, item_id, UPLOAD)
         download = self.app_settings.template_link(space_id, item_id, DOWNLOAD)
         link = upload or download
+        if source_hint is not None and upload is None:
+            raise ShareError("Referenční cestu může měnit jen vydavatel (počítač, odkud se šablona "
+                             "zveřejňuje).")
         if local_path is not None and link is not None and not Path(local_path).is_absolute():
             raise ShareError(f"Zadejte úplnou cestu (včetně disku): {local_path}")
         moved = (local_path is not None and link is not None
@@ -777,15 +811,25 @@ class ShareManager:
                 db.set_source_hint(item_id, source_hint.strip())
         if moved and upload is not None:
             self.app_settings.add_template_link(space_id, item_id, name, item.kind, UPLOAD, str(local_path))
+        mine = self.app_settings.template_link(space_id, item_id, DOWNLOAD)
+        if follow is not None and mine is not None:
+            if follow and same_path(mine["local_path"], mine.get("hint", "")) \
+                    and not same_path(mine["local_path"], item.source_hint):
+                mine["follow"] = True  # čeká na přesun za vydavatelem – původní cesta zůstává
+            else:
+                mine["follow"] = follow and same_path(mine["local_path"], item.source_hint)
+                mine["hint"] = item.source_hint
         for l in self.app_settings.template_links_for(space_id=space_id, item_id=item_id):
             l["item_name"] = name
         self.app_settings.save()
 
-    def adopt_upload(self, space_id: str, item_id: str, source: Path) -> None:
+    def adopt_upload(self, space_id: str, item_id: str, source: Path, update_hint: bool = True) -> None:
         """Zveřejňovat existující položku z tohoto počítače: zdroj source se stane místem, odkud
         se nahrávají nové revize (a referenční cestou pro nové odběratele). Případný můj odběr
         téže položky se tím ruší (stažená kopie zůstane). Liší-li se zdroj od poslední revize,
-        nabídne se jeho nahrání při příští kontrole (pending_uploads)."""
+        nabídne se jeho nahrání při příští kontrole (pending_uploads).
+        update_hint=False: referenční cesta zůstane (jiný vydavatel s jinou cestou – jinak by se
+        odběratelům sledujícím cestu nabízel přesun tam a zpátky); prázdná se nastaví vždy."""
         source = Path(source)
         upload = self.app_settings.template_link(space_id, item_id, UPLOAD)
         if upload is not None:
@@ -799,7 +843,8 @@ class ShareManager:
             if item.kind == FOLDER and not source.is_dir():
                 raise ShareError(f"Složka neexistuje: {source}")
             db.set_subscription(item_id, self.user, self.pc, self.display_name, UPLOAD, item.current_revision)
-            db.set_source_hint(item_id, str(source))
+            if update_hint or not item.source_hint:
+                db.set_source_hint(item_id, str(source))
         download = self.app_settings.template_link(space_id, item_id, DOWNLOAD)
         if download is not None:
             self.app_settings.remove_template_link(download["id"])
@@ -817,9 +862,11 @@ class ShareManager:
 
     # --- odběr (download) -------------------------------------------------------------
 
-    def subscribe(self, space_id: str, item_id: str, local_path: Path, replace: bool = False) -> None:
+    def subscribe(self, space_id: str, item_id: str, local_path: Path, replace: bool = False,
+                  follow: bool = True) -> None:
         """Nastaví položku jako odběr (download) a rovnou stáhne aktuální revizi na local_path.
-        Existující cíl se nahradí (do Koše) jen s replace=True – jinak TargetExistsError."""
+        Existující cíl se nahradí (do Koše) jen s replace=True – jinak TargetExistsError.
+        follow: sledovat cestu vydavatele – platí jen, je-li local_path shodná s referenční."""
         space_root = self.space_root(space_id)
         db = self._read(space_root)
         if db is None:
@@ -845,6 +892,9 @@ class ShareManager:
         with self._write(space_root) as db:
             db.set_subscription(item_id, self.user, self.pc, self.display_name, DOWNLOAD, revision.number)
         self.app_settings.add_template_link(space_id, item_id, item.name, item.kind, DOWNLOAD, str(local_path))
+        link = self.app_settings.template_link(space_id, item_id, DOWNLOAD)
+        link["follow"] = follow and same_path(local_path, item.source_hint)
+        link["hint"] = item.source_hint
         self.app_settings.save()
 
     def unsubscribe(self, space_id: str, item_id: str) -> None:
@@ -919,8 +969,11 @@ class ShareManager:
         return number
 
     def pending_downloads(self) -> list[PendingDownload]:
-        """Odebírané položky (role download), u kterých je na síti novější revize."""
+        """Odebírané položky (role download), u kterých je na síti novější revize, nebo které
+        vydavatel přesunul a odběr jeho cestu sleduje (a na nové cestě je nadřazená složka).
+        Nastavení nemění (může běžet na pozadí) – viz save_follow_defaults."""
         found = []
+        defaults: dict[str, tuple[bool, str]] = {}
         by_space: dict[str, list[dict]] = {}
         for link in self.app_settings.template_links:
             if link["role"] == DOWNLOAD:
@@ -940,18 +993,48 @@ class ShareManager:
                     item = db.item(link["item_id"])
                     if item is None or item.current_revision <= 0:
                         continue
+                    if "follow" not in link:  # odběr z verze bez sledování cesty – výchozí hodnoty
+                        defaults[link["id"]] = (same_path(link["local_path"], item.source_hint),
+                                                item.source_hint)
+                        link = {**link, "follow": defaults[link["id"]][0], "hint": item.source_hint}
                     sub = db.subscription(link["item_id"], self.user, self.pc)
                     known = sub.synced_revision if sub else 0
-                    if item.current_revision > known:
+                    new_path, ready = followed_move(link, item)
+                    if item.current_revision > known or (new_path and ready):
                         latest = db.latest_revision(link["item_id"])
                         found.append(PendingDownload(space_id, space["name"], item.item_id, item.name,
                                                       item.kind, link["local_path"], known,
                                                       item.current_revision,
-                                                      latest.comment if latest else ""))
+                                                      latest.comment if latest else "",
+                                                      new_path if ready else ""))
+        self._follow_defaults = {**self._follow_defaults, **defaults}
         return found
 
+    def save_follow_defaults(self) -> None:
+        """Zapíše do nastavení výchozí sledování cesty u odběrů ze starší verze SPM, které
+        zjistila pending_downloads (sledují, mají-li stejnou cestu jako vydavatel). Volat
+        z hlavního vlákna."""
+        defaults, self._follow_defaults = self._follow_defaults, {}
+        changed = False
+        for link in self.app_settings.template_links:
+            if link["id"] in defaults and "follow" not in link:
+                link["follow"], link["hint"] = defaults[link["id"]]
+                changed = True
+        if changed:
+            self.app_settings.save()
+
     def apply_download(self, pending: PendingDownload) -> None:
-        """Stáhne nejnovější revizi podle PendingDownload (z pending_downloads())."""
+        """Stáhne nejnovější revizi podle PendingDownload (z pending_downloads()). Přesun za
+        vydavatelem (new_path): stáhne se na novou cestu (existující soubory tam do Koše – uživatel
+        to v nabídce potvrdil) a odběr se přepne; na staré cestě soubor zůstane."""
+        self.save_follow_defaults()
+        if pending.new_path:
+            try:
+                self.subscribe(pending.space_id, pending.item_id, Path(pending.new_path), replace=True)
+            except ShareError as e:  # jinak by se nepovedený přesun nabízel stále dokola
+                raise ShareError(f"{e} Přesun lze vypnout v okně Sdílené šablony: Upravit… – zrušit "
+                                 "„Sledovat cestu vydavatele“.") from None
+            return
         space_root = self.space_root(pending.space_id)
         db = self._read(space_root)
         if db is None:

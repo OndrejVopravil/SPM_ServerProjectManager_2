@@ -87,8 +87,11 @@ def test_subscribe_and_unsubscribe_through_dialog(setup, monkeypatch):
     bob_app = AppSettings.from_settings(Settings(local_root=str(tmp_path / "local_bob")), name="W")
     bob_space_id = bob_app.add_share_space("Šablony", str(space))
     bob_mgr = ShareManager(bob_app, user="bob", pc="PC-bob")
+    from spm.gui.sharing_dialog import role_color
     dlg = SharingDialog(bob_mgr)
     try:
+        assert dlg.items.item(0).text() == "Nastaveni"                  # zatím nic
+        assert dlg.items.item(0).foreground().color() == role_color(dlg, None)
         target = tmp_path / "bob_disk" / "nastaveni.ini"
         monkeypatch.setattr(SubscribeDialog, "exec", lambda self: 1)   # Accepted bez zobrazení
         monkeypatch.setattr(SubscribeDialog, "local_path", lambda self: str(target))
@@ -96,11 +99,17 @@ def test_subscribe_and_unsubscribe_through_dialog(setup, monkeypatch):
         assert target.read_text(encoding="utf-8") == "obsah"
         assert dlg.btn_subscribe.isEnabled() is False
         assert dlg.btn_unsubscribe.isEnabled() is True
+        # seznam se obnoví hned (dřív až po zavření a otevření okna)
+        assert dlg.items.item(0).text() == "Nastaveni – cizí (odběr)"
+        assert dlg.items.item(0).foreground().color() == role_color(dlg, DOWNLOAD)
+        assert str(target) in dlg.items.item(0).toolTip()
+        assert dlg.items.currentRow() == 0
 
         monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
         dlg.unsubscribe_item()
         assert bob_app.template_link(bob_space_id, mgr.list_items(space_id)[0].item_id, DOWNLOAD) is None
         assert dlg.btn_subscribe.isEnabled() is True
+        assert dlg.items.item(0).text() == "Nastaveni"
     finally:
         dlg.deleteLater()
 
@@ -137,21 +146,40 @@ def test_edit_item_through_dialog(setup, monkeypatch):
 
 
 def test_edit_dialog_fields_by_role(setup):
-    """Bez role: referenční cesta, bez místní; odběr: obojí; zveřejňování: jen zdroj."""
+    """Bez role: referenční cesta jen k nahlédnutí; odběr: místní cesta a sledování vydavatele;
+    zveřejňování: jen zdroj (= referenční cesta)."""
+    from PySide6.QtWidgets import QLabel
+
     from spm.gui.sharing_dialog import EditItemDialog
     from spm.sharing import DOWNLOAD, UPLOAD, ShareItem
     item = ShareItem("i1", "X", "", "file", "alice", "PC", "", 1, "D:/Sablony/x.ini")
     dialogs = []
+
+    def labels(d):
+        return " ".join(l.text() for l in d.findChildren(QLabel))
     try:
         none = EditItemDialog(item, None)
         dialogs.append(none)
-        assert none.hint.text() == "D:/Sablony/x.ini" and none.local_path() is None
+        assert "D:/Sablony/x.ini" in labels(none) and "jen vydavatel" in labels(none)
+        assert none.local_path() is None and none.follow_value() is None
         down = EditItemDialog(item, {"role": DOWNLOAD, "local_path": "C:/moje/x.ini"})
         dialogs.append(down)
-        assert down.hint.text() == "D:/Sablony/x.ini" and down.local_path() == "C:/moje/x.ini"
+        assert down.local_path() == "C:/moje/x.ini"
+        assert not down.follow.isEnabled() and down.follow_value() is None    # jiná cesta, beze změny
+        down.path.setText("d:\\sablony\\X.ini")                           # stejná cesta jinak zapsaná
+        assert down.follow.isEnabled() and down.follow.isChecked()          # zapne se samo
+        assert down.follow_value() is True
+        legacy = EditItemDialog(item, {"role": DOWNLOAD, "local_path": "D:/Sablony/x.ini"})
+        dialogs.append(legacy)                                              # odběr bez „follow“
+        assert legacy.follow.isChecked() and legacy.follow_value() is None
+        waiting = EditItemDialog(item, {"role": DOWNLOAD, "local_path": "D:/Stare/x.ini",
+                                        "follow": True, "hint": "D:/Stare/x.ini"})
+        dialogs.append(waiting)                                             # čeká na přesun
+        assert waiting.follow.isEnabled() and waiting.follow.isChecked()
+        assert waiting.follow_value() is None
         up = EditItemDialog(item, {"role": UPLOAD, "local_path": "C:/zdroj/x.ini"})
         dialogs.append(up)
-        assert up.hint is None and up.source_hint() is None and up.local_path() == "C:/zdroj/x.ini"
+        assert up.follow_value() is None and up.local_path() == "C:/zdroj/x.ini"
     finally:
         for d in dialogs:
             d.deleteLater()
@@ -194,15 +222,48 @@ def test_adopt_through_dialog_asks_for_confirmation(setup, monkeypatch):
         dlg.deleteLater()
 
 
-def test_edit_dialog_unchanged_reference_path_is_not_written(setup):
-    from spm.gui.sharing_dialog import EditItemDialog
+def test_subscribe_dialog_explains_following(setup):
+    from spm.gui.sharing_dialog import SubscribeDialog
     from spm.sharing import ShareItem
     item = ShareItem("i1", "X", "", "file", "alice", "PC", "", 1, "D:/Sablony/x.ini")
-    dlg = EditItemDialog(item, None)
+    dlg = SubscribeDialog(item)
     try:
-        assert dlg.source_hint() is None                                # beze změny
-        dlg.hint.setText("D:/Jinde/x.ini")
-        assert dlg.source_hint() == "D:/Jinde/x.ini"
+        assert "nabídne se přesun" in dlg.follow_note.text()
+        dlg.path.setText("C:/jinde/x.ini")
+        assert "odběr zůstane" in dlg.follow_note.text()
+    finally:
+        dlg.deleteLater()
+
+
+def test_adopt_with_other_path_asks_about_reference_path(setup, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from spm.config import AppSettings, Settings
+    from spm.gui.sharing_dialog import SharingDialog
+    from spm.sharing import ShareManager
+    app, mgr, tmp_path = setup
+    source = tmp_path / "zdroj.ini"
+    write(source, "obsah")
+    space = tmp_path / "sdileni"
+    item_id = mgr.create_item(app.add_share_space("Šablony", str(space)), source, "file", "Nastaveni", "")
+    bob_app = AppSettings.from_settings(Settings(local_root=str(tmp_path / "local_bob")), name="W")
+    bob_space = bob_app.add_share_space("Šablony", str(space))
+    bob_source = tmp_path / "bob" / "nastaveni.ini"
+    write(bob_source, "obsah")
+    bob = ShareManager(bob_app, user="bob", pc="PC-bob")
+    dlg = SharingDialog(bob)
+    try:
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(bob_source), ""))
+        checks = []
+        monkeypatch.setattr(QMessageBox, "exec", lambda self: checks.append(
+            (self.checkBox().text(), self.checkBox().isChecked()) if self.checkBox() else None) or 0)
+        monkeypatch.setattr(QMessageBox, "clickedButton",
+                            lambda self: next(b for b in self.buttons() if b.text() == "Zveřejňovat odtud"))
+        dlg.adopt_item()
+        text, checked = checks[0]
+        assert str(source) in text
+        assert not checked                              # alice položku dál zveřejňuje – nepřepisovat
+        assert bob.list_items(bob_space)[0].source_hint == str(source)
     finally:
         dlg.deleteLater()
 
